@@ -1,8 +1,8 @@
-import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, HttpEventType } from '@angular/common/http';
 import { Component, OnDestroy, OnInit, ViewChild, HostListener } from '@angular/core';
 import { AbstractControl, FormBuilder, FormGroup, Validators, FormControl, ValidationErrors } from '@angular/forms';
 import { ToastrService } from 'ngx-toastr';
-import { forkJoin, catchError, from, map, mergeMap, of, take, timeout, toArray, Observable, Subscription } from 'rxjs';
+import { forkJoin, catchError, from, map, mergeMap, of, take, timeout, toArray, Observable, Subscription, lastValueFrom } from 'rxjs';
 import { LocalStorageService } from 'src/app/local-storage.service';
 import { LayoutService } from "../../layout/service/app.layout.service";
 import { SystemApiService } from 'src/app/services/system.service';
@@ -42,6 +42,34 @@ type SwarmDevice = {
   connectionAddress?: string; 
   [key: string]: any 
 };
+
+export type WorkerSuffixMode = 'auto_hostname' | 'preserve_suffix';
+
+export interface FleetSyncGroups {
+  pool: boolean;
+  dvfs: boolean;
+  fan: boolean;
+}
+
+export interface FleetSyncItemStatus {
+  device: SwarmDevice;
+  label: string;
+  address: string;
+  selected: boolean;
+  status: 'pending' | 'syncing' | 'restarting' | 'done' | 'error';
+  message: string;
+}
+
+export interface FleetOtaItemStatus {
+  device: SwarmDevice;
+  label: string;
+  address: string;
+  isLocal: boolean;
+  selected: boolean;
+  status: 'pending' | 'uploading_www' | 'uploading_fw' | 'done' | 'rebooting' | 'error';
+  progress: number;
+  message: string;
+}
 
 @Component({
   selector: 'app-swarm',
@@ -85,6 +113,25 @@ export class SwarmComponent implements OnInit, OnDestroy {
 
   public currentDeviceIp: string | null = null;
   private currentDeviceVersion: string | null = null;
+
+  // Fleet Sync Settings state
+  public syncDialogVisible = false;
+  public isSyncingFleet = false;
+  public syncSourceInfo: any = null;
+  public syncLoadingSource = false;
+  public syncGroups: FleetSyncGroups = { pool: true, dvfs: false, fan: false };
+  public syncWorkerSuffixMode: WorkerSuffixMode = 'auto_hostname';
+  public syncStratumPassword = '';
+  public syncFallbackStratumPassword = '';
+  public syncRestartAfterSave = false;
+  public syncTargets: FleetSyncItemStatus[] = [];
+
+  // Fleet OTA Update state
+  public otaDialogVisible = false;
+  public isRunningFleetOta = false;
+  public otaWwwFile: File | null = null;
+  public otaFirmwareFile: File | null = null;
+  public otaTargets: FleetOtaItemStatus[] = [];
 
   @HostListener('document:keydown.esc', ['$event'])
   onEscKey() {
@@ -758,5 +805,354 @@ return this.swarm.filter(axe =>
     }
     
     return false;
+  }
+
+  private getDeviceTargetUri(device: SwarmDevice): string {
+    if (this.isThisDevice(device)) {
+      return '';
+    }
+    const host = device.connectionAddress || device['ipv4'] || device.address;
+    return `http://${host}`;
+  }
+
+  private extractWorkerBase(user?: string): string {
+    if (!user) return '';
+    const dotIndex = user.indexOf('.');
+    return dotIndex === -1 ? user : user.slice(0, dotIndex);
+  }
+
+  private extractWorkerSuffix(user?: string): string {
+    if (!user) return '';
+    const dotIndex = user.indexOf('.');
+    return dotIndex === -1 ? '' : user.slice(dotIndex);
+  }
+
+  public resolveTargetWorkerUser(
+    sourceUser: string,
+    peerHostname: string,
+    peerExistingUser: string | undefined,
+    mode: WorkerSuffixMode
+  ): string {
+    const base = this.extractWorkerBase(sourceUser);
+    if (!base) {
+      return sourceUser || '';
+    }
+    if (mode === 'auto_hostname') {
+      const cleanHost = (peerHostname || '').replace(/\.local$/i, '').trim();
+      return cleanHost ? `${base}.${cleanHost}` : base;
+    }
+    const existingSuffix = this.extractWorkerSuffix(peerExistingUser);
+    return existingSuffix ? `${base}${existingSuffix}` : base;
+  }
+
+  public openSyncSettingsModal(): void {
+    const localDevice = this.swarm.find(dev => this.isThisDevice(dev)) || null;
+    this.syncSourceInfo = localDevice ? { ...localDevice } : null;
+    this.syncGroups = { pool: true, dvfs: false, fan: false };
+    this.syncWorkerSuffixMode = 'auto_hostname';
+    this.syncStratumPassword = '';
+    this.syncFallbackStratumPassword = '';
+    this.syncRestartAfterSave = false;
+    this.syncTargets = this.swarm
+      .filter(dev => !this.isThisDevice(dev))
+      .map(dev => ({
+        device: dev,
+        label: this.getDeviceDisplayName(dev),
+        address: dev.connectionAddress || dev['ipv4'] || dev.address,
+        selected: true,
+        status: 'pending',
+        message: 'Ready',
+      }));
+    this.syncDialogVisible = true;
+    this.syncLoadingSource = true;
+
+    this.systemService.getInfo().pipe(take(1)).subscribe({
+      next: (info) => {
+        this.syncSourceInfo = info;
+        this.syncLoadingSource = false;
+      },
+      error: () => {
+        this.syncLoadingSource = false;
+      }
+    });
+  }
+
+  public get hasSelectedSyncGroups(): boolean {
+    return this.syncGroups.pool || this.syncGroups.dvfs || this.syncGroups.fan;
+  }
+
+  public get hasSelectedSyncTargets(): boolean {
+    return this.syncTargets.some(t => t.selected);
+  }
+
+  public buildSyncPayload(
+    source: any,
+    peer: SwarmDevice,
+    groups: FleetSyncGroups,
+    suffixMode: WorkerSuffixMode,
+    stratumPassword: string = '',
+    fallbackStratumPassword: string = ''
+  ): Record<string, any> {
+    const payload: Record<string, any> = {};
+    const peerHostname = String(peer['hostname'] || peer.displayName || peer.address || '');
+
+    if (groups.pool) {
+      if (source.stratumProtocol !== undefined) payload['stratumProtocol'] = source.stratumProtocol;
+      if (source.stratumURL !== undefined) payload['stratumURL'] = source.stratumURL;
+      if (source.stratumPort !== undefined) payload['stratumPort'] = source.stratumPort;
+      if (source.stratumUser !== undefined) {
+        payload['stratumUser'] = this.resolveTargetWorkerUser(
+          source.stratumUser,
+          peerHostname,
+          peer['stratumUser'],
+          suffixMode
+        );
+      }
+      if (stratumPassword) payload['stratumPassword'] = stratumPassword;
+      if (source.stratumSuggestedDifficulty !== undefined) payload['stratumSuggestedDifficulty'] = source.stratumSuggestedDifficulty;
+      if (source.stratumExtranonceSubscribe !== undefined) payload['stratumExtranonceSubscribe'] = Boolean(source.stratumExtranonceSubscribe);
+      if (source.stratumTLS !== undefined) payload['stratumTLS'] = source.stratumTLS;
+      if (source.stratumCert !== undefined) payload['stratumCert'] = source.stratumCert;
+      if (source.stratumV2ChannelType !== undefined) payload['stratumV2ChannelType'] = source.stratumV2ChannelType;
+      if (source.stratumV2AuthorityPubkey !== undefined) payload['stratumV2AuthorityPubkey'] = source.stratumV2AuthorityPubkey;
+      if (source.stratumDecodeCoinbase !== undefined) payload['stratumDecodeCoinbase'] = Boolean(source.stratumDecodeCoinbase);
+      if (source.stratumCoinProfile !== undefined) payload['stratumCoinProfile'] = source.stratumCoinProfile;
+      if (source.stratumSmartFailover !== undefined) payload['stratumSmartFailover'] = Boolean(source.stratumSmartFailover);
+
+      if (source.fallbackStratumProtocol !== undefined) payload['fallbackStratumProtocol'] = source.fallbackStratumProtocol;
+      if (source.fallbackStratumURL !== undefined) payload['fallbackStratumURL'] = source.fallbackStratumURL;
+      if (source.fallbackStratumPort !== undefined) payload['fallbackStratumPort'] = source.fallbackStratumPort;
+      if (source.fallbackStratumUser !== undefined) {
+        payload['fallbackStratumUser'] = this.resolveTargetWorkerUser(
+          source.fallbackStratumUser,
+          peerHostname,
+          peer['fallbackStratumUser'],
+          suffixMode
+        );
+      }
+      if (fallbackStratumPassword) payload['fallbackStratumPassword'] = fallbackStratumPassword;
+      if (source.fallbackStratumSuggestedDifficulty !== undefined) payload['fallbackStratumSuggestedDifficulty'] = source.fallbackStratumSuggestedDifficulty;
+      if (source.fallbackStratumExtranonceSubscribe !== undefined) payload['fallbackStratumExtranonceSubscribe'] = Boolean(source.fallbackStratumExtranonceSubscribe);
+      if (source.fallbackStratumTLS !== undefined) payload['fallbackStratumTLS'] = source.fallbackStratumTLS;
+      if (source.fallbackStratumCert !== undefined) payload['fallbackStratumCert'] = source.fallbackStratumCert;
+      if (source.fallbackStratumV2ChannelType !== undefined) payload['fallbackStratumV2ChannelType'] = source.fallbackStratumV2ChannelType;
+      if (source.fallbackStratumV2AuthorityPubkey !== undefined) payload['fallbackStratumV2AuthorityPubkey'] = source.fallbackStratumV2AuthorityPubkey;
+      if (source.fallbackStratumDecodeCoinbase !== undefined) payload['fallbackStratumDecodeCoinbase'] = Boolean(source.fallbackStratumDecodeCoinbase);
+      if (source.fallbackStratumCoinProfile !== undefined) payload['fallbackStratumCoinProfile'] = source.fallbackStratumCoinProfile;
+    }
+
+    if (groups.dvfs) {
+      if (source.dvfsProfile !== undefined) payload['dvfsProfile'] = source.dvfsProfile;
+      const freq = source.targetFrequency ?? source.frequency;
+      if (freq !== undefined) payload['frequency'] = freq;
+      const vcore = source.targetVoltage ?? source.coreVoltage;
+      if (vcore !== undefined) payload['coreVoltage'] = vcore;
+      if (source.overclockEnabled !== undefined) payload['overclockEnabled'] = source.overclockEnabled ? 1 : 0;
+    }
+
+    if (groups.fan) {
+      if (source.autofanspeed !== undefined) payload['autofanspeed'] = source.autofanspeed ? 1 : 0;
+      if (source.temptarget !== undefined) payload['temptarget'] = source.temptarget;
+      if (source.minFanSpeed !== undefined) payload['minFanSpeed'] = source.minFanSpeed;
+      if (source.manualFanSpeed !== undefined) payload['manualFanSpeed'] = source.manualFanSpeed;
+    }
+
+    delete payload['hostname'];
+    return payload;
+  }
+
+  public async executeFleetSync(): Promise<void> {
+    if (!this.syncSourceInfo || !this.hasSelectedSyncGroups || !this.hasSelectedSyncTargets || this.isSyncingFleet) {
+      return;
+    }
+
+    this.isSyncingFleet = true;
+    let successCount = 0;
+    let errorCount = 0;
+
+    for (const target of this.syncTargets) {
+      if (!target.selected) {
+        continue;
+      }
+
+      target.status = 'syncing';
+      target.message = 'Applying settings...';
+
+      const payload = this.buildSyncPayload(
+        this.syncSourceInfo,
+        target.device,
+        this.syncGroups,
+        this.syncWorkerSuffixMode,
+        this.syncStratumPassword.trim(),
+        this.syncFallbackStratumPassword.trim()
+      );
+      const uri = `http://${target.address}`;
+
+      try {
+        await lastValueFrom(this.systemService.updateSystem(uri, payload));
+        if (this.syncRestartAfterSave) {
+          target.status = 'restarting';
+          target.message = 'Restarting peer...';
+          try {
+            await lastValueFrom(this.systemService.restart(uri));
+          } catch (restartErr: any) {
+            if (restartErr?.status !== 0) {
+              throw restartErr;
+            }
+          }
+          target.message = 'Synced & restarting';
+        } else {
+          target.message = 'Settings synced';
+        }
+        target.status = 'done';
+        successCount++;
+      } catch (err: any) {
+        target.status = 'error';
+        target.message = err?.error?.message || err?.message || 'Failed to sync settings';
+        errorCount++;
+      }
+    }
+
+    this.isSyncingFleet = false;
+    if (errorCount === 0 && successCount > 0) {
+      this.toastr.success(`Synced settings to ${successCount} peer(s)`);
+    } else if (successCount > 0) {
+      this.toastr.warning(`Synced ${successCount} peer(s), ${errorCount} failed`);
+    } else if (errorCount > 0) {
+      this.toastr.error(`Fleet sync failed for ${errorCount} peer(s)`);
+    }
+    this.refreshList(false);
+  }
+
+  public orderFleetOtaTargets(targets: FleetOtaItemStatus[]): FleetOtaItemStatus[] {
+    const remote = targets.filter(item => !item.isLocal);
+    const local = targets.filter(item => item.isLocal);
+    return [...remote, ...local];
+  }
+
+  public openFleetOtaModal(): void {
+    this.otaWwwFile = null;
+    this.otaFirmwareFile = null;
+    const rawTargets: FleetOtaItemStatus[] = this.swarm.map(dev => {
+      const isLocal = this.isThisDevice(dev);
+      return {
+        device: dev,
+        label: this.getDeviceDisplayName(dev),
+        address: dev.connectionAddress || dev['ipv4'] || dev.address,
+        isLocal,
+        selected: true,
+        status: 'pending',
+        progress: 0,
+        message: isLocal ? 'Queued last (local host)' : 'Queued',
+      };
+    });
+    this.otaTargets = this.orderFleetOtaTargets(rawTargets);
+    this.otaDialogVisible = true;
+  }
+
+  public onFleetOtaFileSelected(event: Event, kind: 'www' | 'firmware'): void {
+    const input = event.target as HTMLInputElement;
+    const file = input.files && input.files.length > 0 ? input.files[0] : null;
+    if (kind === 'www') {
+      this.otaWwwFile = file;
+    } else {
+      this.otaFirmwareFile = file;
+    }
+  }
+
+  public get hasSelectedOtaTargets(): boolean {
+    return this.otaTargets.some(t => t.selected);
+  }
+
+  public get canStartFleetOta(): boolean {
+    return !this.isRunningFleetOta && this.hasSelectedOtaTargets && (!!this.otaWwwFile || !!this.otaFirmwareFile);
+  }
+
+  private uploadOtaArtifact(
+    file: File,
+    uri: string,
+    kind: 'www' | 'firmware',
+    target: FleetOtaItemStatus
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const obs$ = kind === 'www'
+        ? this.systemService.performWWWOTAUpdate(file, uri)
+        : this.systemService.performOTAUpdate(file, uri);
+
+      obs$.subscribe({
+        next: (event) => {
+          if (event.type === HttpEventType.UploadProgress && event.total) {
+            target.progress = Math.round((100 * event.loaded) / event.total);
+          } else if (event.type === HttpEventType.Response) {
+            target.progress = 100;
+            resolve();
+          }
+        },
+        error: (err: HttpErrorResponse) => {
+          if (kind === 'firmware' && target.progress >= 100 && err?.status === 0) {
+            resolve();
+            return;
+          }
+          reject(err);
+        }
+      });
+    });
+  }
+
+  public async executeFleetOta(): Promise<void> {
+    if (!this.canStartFleetOta) {
+      return;
+    }
+
+    this.isRunningFleetOta = true;
+    this.otaTargets = this.orderFleetOtaTargets(this.otaTargets);
+
+    let successCount = 0;
+    let errorCount = 0;
+
+    for (const target of this.otaTargets) {
+      if (!target.selected) {
+        continue;
+      }
+
+      const uri = this.getDeviceTargetUri(target.device);
+      target.progress = 0;
+
+      try {
+        if (this.otaWwwFile) {
+          target.status = 'uploading_www';
+          target.message = 'Uploading www.bin...';
+          await this.uploadOtaArtifact(this.otaWwwFile, uri, 'www', target);
+        }
+
+        if (this.otaFirmwareFile) {
+          target.progress = 0;
+          target.status = 'uploading_fw';
+          target.message = 'Uploading esp-miner.bin...';
+          await this.uploadOtaArtifact(this.otaFirmwareFile, uri, 'firmware', target);
+          target.status = 'rebooting';
+          target.message = target.isLocal ? 'Rebooting local host...' : 'Done / Rebooting';
+        } else {
+          target.status = 'done';
+          target.message = 'WWW updated';
+        }
+        successCount++;
+      } catch (err: any) {
+        target.status = 'error';
+        target.message = err?.status === 0
+          ? 'Connection/CORS error (update peer locally once if on older firmware)'
+          : (err?.error || err?.message || 'OTA upload failed');
+        errorCount++;
+      }
+    }
+
+    this.isRunningFleetOta = false;
+    if (errorCount === 0 && successCount > 0) {
+      this.toastr.success(`Fleet OTA finished for ${successCount} device(s)`);
+    } else if (successCount > 0) {
+      this.toastr.warning(`Fleet OTA finished: ${successCount} succeeded, ${errorCount} failed`);
+    } else if (errorCount > 0) {
+      this.toastr.error(`Fleet OTA failed for ${errorCount} device(s)`);
+    }
   }
 }

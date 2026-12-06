@@ -9,8 +9,19 @@
             </tr>
         </table>
 
-        <button pButton class="btn btn-primary mt-5" (click)="identifyDevice()">
-            Identify device
-        </button>
+        <div class="flex flex-wrap gap-2 mt-5">
+            <button pButton class="btn btn-primary" (click)="identifyDevice()">
+                Identify device
+            </button>
+            <button
+                *ngIf="data.info.coredumpPresent && !coredumpCleared"
+                pButton
+                type="button"
+                class="p-button-warning"
+                [disabled]="isClearingCoredump"
+                (click)="clearCoredump()">
+                {{ isClearingCoredump ? 'Clearing Coredump...' : 'Clear Coredump' }}
+            </button>
+        </div>
     </div>
 </div>

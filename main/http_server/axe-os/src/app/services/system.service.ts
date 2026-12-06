@@ -130,6 +130,8 @@ export class SystemApiService {
         axeOSVersion: "v2.12.0",
         idfVersion: "v5.5.1",
         resetReason: "Power-on reset",
+        coredumpPresent: false,
+        coredumpSummary: "",
         boardVersion: "602",
         display: "SSD1306 (128x32)",
         rotation: 0,
@@ -334,6 +336,18 @@ export class SystemApiService {
     return of({ cleared: true, message: 'Power fault cleared (mock)' });
   }
 
+  public clearCoredump(uri: string = ''): Observable<{ cleared?: boolean; message?: string }> {
+    if (environment.production && this.api && !uri) {
+      return from(this.api.invoke(functions.clearCoredump, {}) as Promise<{ cleared?: boolean; message?: string }>);
+    }
+
+    if (environment.production && uri) {
+      return this.httpClient.post<{ cleared?: boolean; message?: string }>(`${uri}/api/system/coredump/clear`, {});
+    }
+
+    return of({ cleared: true, message: 'Stored coredump cleared (mock)' });
+  }
+
   public pauseMining(uri: string = ''): Observable<GenericResponse> {
     if (environment.production && this.api && !uri) {
       return from(this.api.invoke(functions.pauseMining, {}) as Promise<GenericResponse>);
@@ -422,12 +436,12 @@ export class SystemApiService {
     });
   }
 
-  public performOTAUpdate(file: File | Blob): Observable<HttpEvent<string>> {
-    return this.otaUpdate(file, '/api/system/OTA');
+  public performOTAUpdate(file: File | Blob, uri: string = ''): Observable<HttpEvent<string>> {
+    return this.otaUpdate(file, `${uri}/api/system/OTA`);
   }
 
-  public performWWWOTAUpdate(file: File | Blob): Observable<HttpEvent<string>> {
-    return this.otaUpdate(file, '/api/system/OTAWWW');
+  public performWWWOTAUpdate(file: File | Blob, uri: string = ''): Observable<HttpEvent<string>> {
+    return this.otaUpdate(file, `${uri}/api/system/OTAWWW`);
   }
 
   public getAsicSettings(uri: string = ''): Observable<ISystemASIC> {

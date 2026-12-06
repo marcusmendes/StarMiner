@@ -20,6 +20,9 @@
 
 #include "dns_server.h"
 #include "esp_ota_ops.h"
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+#include "esp_core_dump.h"
+#endif
 #include "esp_wifi.h"
 #include "lwip/inet.h"
 #include <arpa/inet.h>
@@ -155,6 +158,38 @@ static esp_err_t GET_system_logs(httpd_req_t *req)
 
 static GlobalState * GLOBAL_STATE;
 static httpd_handle_t server = NULL;
+static dns_server_handle_t s_dns_server = NULL;
+
+static void start_captive_dns_if_needed(void)
+{
+    if (s_dns_server != NULL || GLOBAL_STATE == NULL) {
+        return;
+    }
+
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_wifi_get_mode(&mode);
+    bool softap_active = GLOBAL_STATE->SYSTEM_MODULE.ap_enabled || mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA;
+    if (!softap_active) {
+        return;
+    }
+
+    dns_server_config_t dns_config = DNS_SERVER_CONFIG_SINGLE("*" /* all A queries */, "WIFI_AP_DEF" /* softAP netif ID */);
+    s_dns_server = start_dns_server(&dns_config);
+    if (s_dns_server == NULL) {
+        ESP_LOGW(TAG, "Failed to start captive portal DNS server");
+    } else {
+        ESP_LOGI(TAG, "Captive portal DNS server started for SoftAP");
+    }
+}
+
+static void http_wifi_ap_event_handler(void * arg, esp_event_base_t event_base, int32_t event_id, void * event_data)
+{
+    (void)arg;
+    (void)event_data;
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STACONNECTED) {
+        start_captive_dns_if_needed();
+    }
+}
 
 esp_err_t HTTP_send_json(httpd_req_t * req, const cJSON * item, int * prebuffer_len)
 {
@@ -851,11 +886,25 @@ static esp_err_t PATCH_update_settings(httpd_req_t * req)
         }
     }
 
-    // Create response JSON
-    cJSON *response = cJSON_CreateObject();
+    // Create response JSON only when redirecting on hostname change
     if (redirect_url) {
-        cJSON_AddStringToObject(response, "status", "success");
+        cJSON *response = cJSON_CreateObject();
+        if (response == NULL) {
+            free(redirect_url);
+            cJSON_Delete(root);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Memory allocation failed");
+            return ESP_OK;
+        }
         cJSON *redirect = cJSON_CreateObject();
+        if (redirect == NULL) {
+            cJSON_Delete(response);
+            free(redirect_url);
+            cJSON_Delete(root);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Memory allocation failed");
+            return ESP_OK;
+        }
+
+        cJSON_AddStringToObject(response, "status", "success");
         cJSON_AddStringToObject(redirect, "url", redirect_url);
         cJSON_AddNumberToObject(redirect, "delay", 2000);
         cJSON_AddStringToObject(redirect, "message", "Hostname updated. Redirecting to new address...");
@@ -1019,6 +1068,49 @@ static esp_err_t POST_clear_power_fault(httpd_req_t * req)
     }
     cJSON_AddStringToObject(root, "message",
                             cleared ? "Power fault cleared" : "Power fault still active - check hardware/power supply");
+
+    esp_err_t res = HTTP_send_json(req, root, &api_common_prebuffer_len);
+    cJSON_Delete(root);
+    return res;
+}
+
+static esp_err_t POST_clear_coredump(httpd_req_t * req)
+{
+    if (is_network_allowed(req) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    }
+
+    if (set_cors_headers(req) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+
+    bool cleared = false;
+    const char * message = "Flash coredump support is disabled";
+
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+    esp_err_t err = esp_core_dump_image_erase();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to erase stored coredump: %s", esp_err_to_name(err));
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to clear coredump");
+        return ESP_OK;
+    }
+    GLOBAL_STATE->SYSTEM_MODULE.coredump_present = false;
+    GLOBAL_STATE->SYSTEM_MODULE.coredump_summary[0] = '\0';
+    cleared = true;
+    message = "Stored coredump cleared";
+    ESP_LOGI(TAG, "Cleared stored flash coredump");
+#endif
+
+    httpd_resp_set_type(req, "application/json");
+    cJSON * root = cJSON_CreateObject();
+    if (root == NULL) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Memory allocation failed");
+        return ESP_OK;
+    }
+
+    cJSON_AddBoolToObject(root, "cleared", cleared);
+    cJSON_AddStringToObject(root, "message", message);
 
     esp_err_t res = HTTP_send_json(req, root, &api_common_prebuffer_len);
     cJSON_Delete(root);
@@ -1284,6 +1376,11 @@ esp_err_t POST_WWW_update(httpd_req_t * req)
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
 
+    if (set_cors_headers(req) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+
     wifi_mode_t mode;
     esp_wifi_get_mode(&mode);
     if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)
@@ -1302,13 +1399,17 @@ esp_err_t POST_WWW_update(httpd_req_t * req)
     const esp_partition_t * www_partition =
         esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "www");
     if (www_partition == NULL) {
+        GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
+        snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Partition Error");
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "WWW partition not found");
         return ESP_OK;
     }
 
     // Don't attempt to write more than what can be stored in the partition
-    if (remaining > www_partition->size) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "File provided is too large for device");
+    if (remaining <= 0 || remaining > www_partition->size) {
+        GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
+        snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Invalid Size");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid WWW image size");
         return ESP_OK;
     }
 
@@ -1316,7 +1417,12 @@ esp_err_t POST_WWW_update(httpd_req_t * req)
     size_t erase_size = 65536; // 64KB chunks
     for (size_t offset = 0; offset < www_partition->size; offset += erase_size) {
         size_t size_to_erase = MIN(erase_size, www_partition->size - offset);
-        ESP_ERROR_CHECK(esp_partition_erase_range(www_partition, offset, size_to_erase));
+        if (esp_partition_erase_range(www_partition, offset, size_to_erase) != ESP_OK) {
+            GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
+            snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Erase Error");
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erase Error");
+            return ESP_OK;
+        }
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
 
@@ -1327,12 +1433,14 @@ esp_err_t POST_WWW_update(httpd_req_t * req)
         if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) {
             continue;
         } else if (recv_len <= 0) {
+            GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
             snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Protocol Error");
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Protocol Error");
             return ESP_OK;
         }
 
         if (esp_partition_write(www_partition, www_partition->size - remaining, (const void *) buf, recv_len) != ESP_OK) {
+            GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
             snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Write Error");
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Write Error");
             return ESP_OK;
@@ -1368,6 +1476,11 @@ esp_err_t POST_OTA_update(httpd_req_t * req)
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
 
+    if (set_cors_headers(req) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+
     wifi_mode_t mode;
     esp_wifi_get_mode(&mode);
     if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)
@@ -1381,11 +1494,22 @@ esp_err_t POST_OTA_update(httpd_req_t * req)
     snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Starting...");
 
     char buf[1000];
-    esp_ota_handle_t ota_handle;
+    esp_ota_handle_t ota_handle = 0;
     int remaining = req->content_len;
+    if (remaining <= 0) {
+        GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
+        snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Invalid Size");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid firmware image size");
+        return ESP_OK;
+    }
 
     const esp_partition_t * ota_partition = esp_ota_get_next_update_partition(NULL);
-    ESP_ERROR_CHECK(esp_ota_begin(ota_partition, OTA_SIZE_UNKNOWN, &ota_handle));
+    if (ota_partition == NULL || esp_ota_begin(ota_partition, OTA_SIZE_UNKNOWN, &ota_handle) != ESP_OK) {
+        GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
+        snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "OTA Begin Error");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA initialization failed");
+        return ESP_OK;
+    }
 
     int chunks = 0;
     while (remaining > 0) {
@@ -1397,6 +1521,8 @@ esp_err_t POST_OTA_update(httpd_req_t * req)
 
             // Serious Error: Abort OTA
         } else if (recv_len <= 0) {
+            esp_ota_abort(ota_handle);
+            GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
             snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Protocol Error");
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Protocol Error");
             return ESP_OK;
@@ -1405,6 +1531,7 @@ esp_err_t POST_OTA_update(httpd_req_t * req)
         // Successful Upload: Flash firmware chunk
         if (esp_ota_write(ota_handle, (const void *) buf, recv_len) != ESP_OK) {
             esp_ota_abort(ota_handle);
+            GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
             snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Write Error");
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Write Error");
             return ESP_OK;
@@ -1424,6 +1551,7 @@ esp_err_t POST_OTA_update(httpd_req_t * req)
 
     // Validate and switch to new OTA image and reboot
     if (esp_ota_end(ota_handle) != ESP_OK || esp_ota_set_boot_partition(ota_partition) != ESP_OK) {
+        GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
         snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Validation Error");
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Validation / Activation Error");
         return ESP_OK;
@@ -1474,7 +1602,7 @@ esp_err_t start_rest_server(void * pvParameters)
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.stack_size = 8192;
     config.max_open_sockets = 20;
-    config.max_uri_handlers = 25;
+    config.max_uri_handlers = 32;
     config.close_fn = websocket_close_fn;
     config.lru_purge_enable = true;
 
@@ -1602,6 +1730,14 @@ esp_err_t start_rest_server(void * pvParameters)
     };
     httpd_register_uri_handler(server, &system_clear_power_fault_uri);
 
+    httpd_uri_t system_clear_coredump_uri = {
+        .uri = "/api/system/coredump/clear",
+        .method = HTTP_POST,
+        .handler = POST_clear_coredump,
+        .user_ctx = NULL
+    };
+    httpd_register_uri_handler(server, &system_clear_coredump_uri);
+
     httpd_uri_t update_system_settings_uri = {
         .uri = "/api/system", 
         .method = HTTP_PATCH, 
@@ -1688,9 +1824,17 @@ esp_err_t start_rest_server(void * pvParameters)
         ESP_LOGE(TAG, "Error creating ws api task");
     }
 
-    // Start the DNS server that will redirect all queries to the softAP IP
-    dns_server_config_t dns_config = DNS_SERVER_CONFIG_SINGLE("*" /* all A queries */, "WIFI_AP_DEF" /* softAP netif ID */);
-    start_dns_server(&dns_config);
+    esp_err_t dns_evt_err = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED,
+                                                                &http_wifi_ap_event_handler, NULL, NULL);
+    if (dns_evt_err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to register AP station event handler for captive DNS: %s", esp_err_to_name(dns_evt_err));
+    }
+
+    // Start the captive DNS server only when operating in SoftAP-only / unconfigured Wi-Fi mode
+    // (or lazily when a station connects to the SoftAP).
+    if (GLOBAL_STATE->SYSTEM_MODULE.ssid == NULL || GLOBAL_STATE->SYSTEM_MODULE.ssid[0] == '\0') {
+        start_captive_dns_if_needed();
+    }
 
     return ESP_OK;
 err_start:

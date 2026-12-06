@@ -4,6 +4,7 @@
 #include <esp_err.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_psram.h"
 #include <nvs_flash.h>
 #include <nvs.h>
 #include <freertos/FreeRTOS.h>
@@ -363,7 +364,13 @@ esp_err_t nvs_config_init(void)
                 case TYPE_U16: {
                     uint16_t val;
                     ret = nvs_get_u16(handle, nvs_key, &val);
-                    setting->value[idx].u16 = (ret == ESP_OK) ? val : setting->default_value.u16;
+                    if (ret == ESP_OK) {
+                        setting->value[idx].u16 = val;
+                    } else if (key == NVS_CONFIG_STATISTICS_FREQUENCY && esp_psram_is_initialized()) {
+                        setting->value[idx].u16 = 10;
+                    } else {
+                        setting->value[idx].u16 = setting->default_value.u16;
+                    }
                     break;
                 }
                 case TYPE_I32: {

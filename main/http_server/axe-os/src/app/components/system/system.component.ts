@@ -32,6 +32,8 @@ export class SystemComponent implements OnInit, OnDestroy {
   public asic$: Observable<ISystemASIC>;
   public combinedData$: Observable<CombinedData>;
   public isConnected$: Observable<boolean>;
+  public isClearingCoredump = false;
+  public coredumpCleared = false;
 
   private destroy$ = new Subject<void>();
 
@@ -104,6 +106,7 @@ export class SystemComponent implements OnInit, OnDestroy {
       { label: 'ASIC Type', value: (data.asic.asicCount > 1 ? data.asic.asicCount + 'x ' : ' ') + data.asic.ASICModel, class: 'pb-3' },
       { label: 'Uptime', value: DateAgoPipe.transform(data.info.uptimeSeconds) },
       { label: 'Reset Reason', value: data.info.resetReason },
+      this.getStoredCoredumpRow(data.info),
       { label: 'DVFS Profile', value: this.formatDvfsProfile(data.info.dvfsProfile) },
       ...(data.info.dvfsProfile === 4 || ((data.info.adaptiveBestFreq ?? 0) > 0 && (data.info.adaptiveBestVcore ?? 0) > 0)
         ? [{ label: 'Adaptive Safe Point', value: this.formatAdaptiveSafePoint(data.info) }]
@@ -129,6 +132,25 @@ export class SystemComponent implements OnInit, OnDestroy {
     ];
   }
 
+  private getStoredCoredumpRow(info: ISystemInfo): TableRow {
+    const hasCoredump = !!info.coredumpPresent && !this.coredumpCleared;
+    if (hasCoredump) {
+      const summary = info.coredumpSummary?.trim();
+      return {
+        label: 'Stored Coredump',
+        value: summary || 'Present (see boot log)',
+        valueClass: 'text-orange-500',
+        tooltip: summary || 'Flash coredump image detected on boot',
+      };
+    }
+    return {
+      label: 'Stored Coredump',
+      value: 'None',
+      valueClass: 'text-green-500',
+      tooltip: 'No valid coredump stored in flash',
+    };
+  }
+
   identifyDevice(): void {
     this.systemService.identify()
       .pipe(this.loadingService.lockUIUntilComplete())
@@ -138,6 +160,25 @@ export class SystemComponent implements OnInit, OnDestroy {
         },
         error: (err: HttpErrorResponse) => {
           this.toastr.error(`Could not identify device. ${err.message}`);
+        }
+      });
+  }
+
+  clearCoredump(): void {
+    this.isClearingCoredump = true;
+    this.systemService.clearCoredump()
+      .pipe(this.loadingService.lockUIUntilComplete())
+      .subscribe({
+        next: (result) => {
+          this.isClearingCoredump = false;
+          if (result?.cleared !== false) {
+            this.coredumpCleared = true;
+          }
+          this.toastr.success(result?.message || 'Stored coredump cleared');
+        },
+        error: (err: HttpErrorResponse) => {
+          this.isClearingCoredump = false;
+          this.toastr.error(`Could not clear coredump. ${err.message}`);
         }
       });
   }

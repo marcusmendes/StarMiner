@@ -1,4 +1,6 @@
+import 'chartjs-adapter-moment';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { BehaviorSubject } from 'rxjs';
 import { HomeComponent } from './home.component';
 import { provideHttpClient } from '@angular/common/http';
 import { provideToastr } from 'ngx-toastr';
@@ -20,6 +22,7 @@ import { SatsPipe } from 'src/app/pipes/sats.pipe';
 import { ByteSuffixPipe } from 'src/app/pipes/byte-suffix.pipe';
 
 import { TooltipTextIconComponent } from 'src/app/components/tooltip-text-icon/tooltip-text-icon.component';
+import { TooltipIconComponent } from 'src/app/components/tooltip-icon/tooltip-icon.component';
 import { ConfettiComponent } from 'src/app/components/confetti/confetti.component';
 import { SnowflakesComponent } from 'src/app/components/snowflakes/snowflakes.component';
 
@@ -41,6 +44,7 @@ describe('HomeComponent', () => {
       declarations: [
         HomeComponent,
         TooltipTextIconComponent,
+        TooltipIconComponent,
         ConfettiComponent,
         SnowflakesComponent,
         HashSuffixPipe,
@@ -263,6 +267,76 @@ describe('HomeComponent', () => {
       const spy = spyOn(sysService, 'clearPowerFault').and.callThrough();
       component.clearPowerFault();
       expect(spy).toHaveBeenCalled();
+    });
+
+    it('should detect account pool mode and hide Fee/Share row when coinUserIsAddress === 0 or coinTicker === SHA256', () => {
+      expect(component.isAccountPoolMode({ ...baseSystemInfo, coinUserIsAddress: 0, coinTicker: 'BTC' })).toBeTrue();
+      expect(component.isAccountPoolMode({ ...baseSystemInfo, coinUserIsAddress: 1, coinTicker: 'SHA256' })).toBeTrue();
+      expect(component.isAccountPoolMode({ ...baseSystemInfo, coinUserIsAddress: 1, coinTicker: 'BTC' })).toBeFalse();
+
+      const outputs = [{ value: 312500000, address: '1PoolAddr', isUserOutput: false }];
+      expect(component.shouldShowPayoutRow({ ...baseSystemInfo, coinUserIsAddress: 0, coinTicker: 'BTC', coinbaseOutputs: outputs })).toBeFalse();
+      expect(component.shouldShowPayoutRow({ ...baseSystemInfo, coinUserIsAddress: 1, coinTicker: 'SHA256', coinbaseOutputs: outputs })).toBeFalse();
+      expect(component.shouldShowPayoutRow({ ...baseSystemInfo, coinUserIsAddress: 1, coinTicker: 'BTC', coinbaseOutputs: outputs })).toBeTrue();
+    });
+
+    it('should render verbatim stratumUser without AddressPipe, hide Share row, and show statsFrequency=0 hint in DOM', () => {
+      const accountInfo: any = {
+        ...baseSystemInfo,
+        stratumUser: 'mendesxx.Bitaxe',
+        stratumURL: 'btc.viabtc.io',
+        stratumPort: 3333,
+        stratumProtocol: 'SV1',
+        power: 15,
+        voltage: 5,
+        current: 3,
+        coreVoltageActual: 1.15,
+        hashRate: 500,
+        hashRate_1m: 500,
+        hashRate_10m: 500,
+        hashRate_1h: 500,
+        expectedHashrate: 500,
+        errorPercentage: 0.1,
+        sharesAccepted: 10,
+        sharesRejected: 0,
+        bestDiff: 1000,
+        bestSessionDiff: 500,
+        uptimeSeconds: 120,
+        temp: 55,
+        temp2: -1,
+        vrTemp: 50,
+        fanrpm: 3000,
+        fan2rpm: 0,
+        fanspeed: 50,
+        poolDifficulty: 1024,
+        responseTime: 25,
+        poolHealthScore: 99,
+        poolRttEwmaMs: 25,
+        poolStaleRatePct: 0,
+        staleSharesSuppressed: 0,
+        smartFailoverCount: 0,
+        statsFrequency: 0,
+        coinUserIsAddress: 0,
+        coinTicker: 'SHA256',
+        coinbaseOutputs: [{ value: 312500000, address: '1PoolAddr', isUserOutput: false }],
+        coinbaseValueTotalSatoshis: 312500000,
+        coinbaseValueUserSatoshis: 0,
+      };
+
+      component.info$ = new BehaviorSubject(accountInfo);
+      component.activePoolUser = 'mendesxx.Bitaxe';
+      component.activePoolUserAddressPart = 'mendesxx';
+      component.activePoolUserSuffixPart = '.Bitaxe';
+      fixture.detectChanges();
+
+      const rootEl: HTMLElement = fixture.nativeElement;
+      const poolCardText = rootEl.querySelector('[gs-id="pool"]')?.textContent || '';
+      const chartCardText = rootEl.querySelector('[gs-id="chart"]')?.textContent || '';
+      expect(poolCardText).toContain('mendesxx.Bitaxe');
+      expect(poolCardText).not.toContain('mend esxx');
+      expect(poolCardText).not.toContain('Share');
+      expect(poolCardText).not.toContain('Fee');
+      expect(chartCardText).toContain('statsFrequency = 0');
     });
   });
 });

@@ -214,6 +214,12 @@
             <div class="grid-stack-item-content">
                 <ng-container *ngIf="!info.power_fault">
                     <div class="card">
+                        <div *ngIf="info.statsFrequency === 0" class="p-inline-message p-inline-message-info w-full mb-3 py-2 px-3 border-round-md flex align-items-center gap-2">
+                            <i class="pi pi-info-circle"></i>
+                            <span class="text-sm">
+                                Historical chart logging is disabled (<code>statsFrequency = 0</code>). Enable it in <a routerLink="/settings" class="font-semibold underline">Settings</a> to record persistent chart history.
+                            </span>
+                        </div>
                         <form [formGroup]="form">
                             <div class="flex flex-nowrap justify-content-between mb-3">
                                 <p-dropdown
@@ -451,7 +457,12 @@
                             </div>
 
                             <div pTooltip="{{ activePoolUser }}" tooltipPosition="top" sensitive-data>
-                                <span class="text-monospace font-bold">{{ activePoolUserAddressPart | address }}</span>{{ activePoolUserSuffixPart }}
+                                <ng-container *ngIf="isAccountPoolMode(info); else addressFormattedUser">
+                                    <span class="text-monospace font-bold">{{ activePoolUser }}</span>
+                                </ng-container>
+                                <ng-template #addressFormattedUser>
+                                    <span class="text-monospace font-bold">{{ activePoolUserAddressPart | address }}</span>{{ activePoolUserSuffixPart }}
+                                </ng-template>
                             </div>
                         </div>
 
@@ -466,7 +477,7 @@
                                 {{ info.responseTime | number:'1.1-1' }} ms<span *ngIf="(info.responseShareBatch ?? 0) > 1" class="text-500" pTooltip="The pool acknowledged {{ info.responseShareBatch }} shares in one batch; the time reflects the most recent share, so it may include the pool's batching window" tooltipPosition="top">&nbsp;(batched ×{{ info.responseShareBatch }})</span>
                             </ng-container>
                         </div>
-                        <div class="flex flex-nowrap" *ngIf="(info.coinbaseOutputs?.length ?? 0) > 0">
+                        <div class="flex flex-nowrap" *ngIf="shouldShowPayoutRow(info)">
                             @let percentage = payoutPercentage;
                             <ng-container *ngIf="percentage >= 95">
                                 <div class="col-fixed-width text-500">

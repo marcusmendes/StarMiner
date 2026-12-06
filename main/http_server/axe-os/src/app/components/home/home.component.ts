@@ -1090,6 +1090,14 @@ export class HomeComponent implements OnInit, OnDestroy {
     return -1;
   }
 
+  public isAccountPoolMode(info?: ISystemInfo): boolean {
+    return info?.coinUserIsAddress === 0 || info?.coinTicker === 'SHA256';
+  }
+
+  public shouldShowPayoutRow(info?: ISystemInfo): boolean {
+    return (info?.coinbaseOutputs?.length ?? 0) > 0 && !this.isAccountPoolMode(info);
+  }
+
   public getDvfsProfileLabel(profile?: number): string {
     switch (profile) {
       case 1: return 'Efficiency';

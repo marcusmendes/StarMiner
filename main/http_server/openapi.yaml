@@ -246,6 +246,8 @@ components:
         - poolStaleRatePct
         - staleSharesSuppressed
         - smartFailoverCount
+        - coredumpPresent
+        - coredumpSummary
       properties:
         ASICModel:
           type: string
@@ -440,6 +442,12 @@ components:
         resetReason:
           type: string
           description: Reason for the last system reset
+        coredumpPresent:
+          type: boolean
+          description: Whether a valid coredump is currently stored in flash
+        coredumpSummary:
+          type: string
+          description: Summary of the stored flash coredump, if present
         runningPartition:
           type: string
           description: Currently active OTA partition
@@ -1289,6 +1297,30 @@ paths:
                     type: string
                   message:
                     type: string
+        '500':
+          description: Internal server error
+
+  /api/system/coredump/clear:
+    post:
+      summary: Clear stored flash coredump
+      description: Erases the coredump flash partition and clears the cached coredump summary
+      operationId: clearCoredump
+      tags:
+        - system
+      responses:
+        '200':
+          description: Stored coredump cleared
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cleared:
+                    type: boolean
+                  message:
+                    type: string
+        '401':
+          description: Unauthorized - Client not in allowed network range
         '500':
           description: Internal server error
 

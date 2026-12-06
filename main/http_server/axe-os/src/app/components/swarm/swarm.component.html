@@ -19,8 +19,30 @@
             </div>
         </div>
 
-        <div class="mt-2 mb-3 gap-2 sm:gap-3 flex justify-content-end">
-            <div class="flex gap-2 sm:gap-3">
+        <div class="mt-2 mb-3 gap-2 sm:gap-3 flex flex-wrap justify-content-between align-items-center">
+            <div class="flex flex-wrap gap-2">
+                <button
+                    pButton
+                    type="button"
+                    icon="pi pi-sync"
+                    label="Sync Settings"
+                    class="p-button-sm p-button-outlined"
+                    (click)="openSyncSettingsModal()"
+                    pTooltip="Copy Pool, DVFS, or Fan settings to selected fleet peers"
+                    tooltipPosition="top">
+                </button>
+                <button
+                    pButton
+                    type="button"
+                    icon="pi pi-upload"
+                    label="Fleet OTA"
+                    class="p-button-sm p-button-outlined"
+                    (click)="openFleetOtaModal()"
+                    pTooltip="Upload www.bin and/or esp-miner.bin sequentially across the fleet"
+                    tooltipPosition="top">
+                </button>
+            </div>
+            <div class="flex flex-wrap gap-2 sm:gap-3 ml-auto">
                 <div *ngIf="gridView && filteredSwarm.length">
                     <ng-template #sortTemplate let-option>
                         <span>{{option.label}}</span>
@@ -238,8 +260,8 @@
                 </div>
             </div>
 
-            <div class="card overflow-x-auto" *ngIf="!gridView">
-                <table class="w-full">
+            <div class="card overflow-x-auto swarm-table-wrapper" *ngIf="!gridView">
+                <table class="w-full swarm-table">
                     <thead>
                         <tr>
                             <th *ngFor="let field of [
@@ -342,52 +364,54 @@
                             </td>
                             <td>{{axe.poolDifficulty}}</td>
                             <td>{{axe.version}}</td>
-                            <td class="flex align-items-center mb-1 gap-3 md:gap-2">
-                                <p-button
-                                    icon="pi pi-pencil"
-                                    pp-button
-                                    pTooltip="Edit"
-                                    tooltipPosition="top"
-                                    severity="secondary"
-                                    class="inline-block"
-                                    styleClass="button-icon"
-                                    (click)="edit(axe)" />
-                                <p-button
-                                    [icon]="'pi ' + (axe.miningPaused ? 'pi-play-circle' : 'pi-pause-circle')"
-                                    pp-button
-                                    [pTooltip]="axe.miningPaused ? 'Resume Mining' : 'Pause Mining'"
-                                    tooltipPosition="top"
-                                    severity="secondary"
-                                    class="inline-block"
-                                    styleClass="button-icon"
-                                    (click)="postAction(axe, axe.miningPaused ? 'resume' : 'pause')" />
-                                <p-button
-                                    icon="pi pi-refresh"
-                                    pp-button
-                                    pTooltip="Restart"
-                                    tooltipPosition="top"
-                                    severity="secondary"
-                                    styleClass="button-icon"
-                                    class="inline-block"
-                                    (click)="postAction(axe, 'restart')" />
-                                <p-button
-                                    icon="pi pi-lightbulb"
-                                    pp-button
-                                    pTooltip="Identify"
-                                    tooltipPosition="top"
-                                    severity="secondary"
-                                    class="inline-block"
-                                    styleClass="button-icon"
-                                    (click)="postAction(axe, 'identify')" />
-                                <p-button
-                                    icon="pi pi-trash"
-                                    pp-button
-                                    pTooltip="Remove"
-                                    tooltipPosition="top"
-                                    severity="secondary"
-                                    class="inline-block"
-                                    styleClass="button-icon"
-                                    (click)="remove(axe)" />
+                            <td class="swarm-actions-cell">
+                                <div class="flex align-items-center justify-content-end gap-1 xl:gap-2">
+                                    <p-button
+                                        icon="pi pi-pencil"
+                                        pp-button
+                                        pTooltip="Edit"
+                                        tooltipPosition="top"
+                                        severity="secondary"
+                                        class="inline-block"
+                                        styleClass="button-icon"
+                                        (click)="edit(axe)" />
+                                    <p-button
+                                        [icon]="'pi ' + (axe.miningPaused ? 'pi-play-circle' : 'pi-pause-circle')"
+                                        pp-button
+                                        [pTooltip]="axe.miningPaused ? 'Resume Mining' : 'Pause Mining'"
+                                        tooltipPosition="top"
+                                        severity="secondary"
+                                        class="inline-block"
+                                        styleClass="button-icon"
+                                        (click)="postAction(axe, axe.miningPaused ? 'resume' : 'pause')" />
+                                    <p-button
+                                        icon="pi pi-refresh"
+                                        pp-button
+                                        pTooltip="Restart"
+                                        tooltipPosition="top"
+                                        severity="secondary"
+                                        styleClass="button-icon"
+                                        class="inline-block"
+                                        (click)="postAction(axe, 'restart')" />
+                                    <p-button
+                                        icon="pi pi-lightbulb"
+                                        pp-button
+                                        pTooltip="Identify"
+                                        tooltipPosition="top"
+                                        severity="secondary"
+                                        class="inline-block"
+                                        styleClass="button-icon"
+                                        (click)="postAction(axe, 'identify')" />
+                                    <p-button
+                                        icon="pi pi-trash"
+                                        pp-button
+                                        pTooltip="Remove"
+                                        tooltipPosition="top"
+                                        severity="secondary"
+                                        class="inline-block"
+                                        styleClass="button-icon"
+                                        (click)="remove(axe)" />
+                                </div>
                             </td>
                         </tr>
                     </tbody>
@@ -442,4 +466,159 @@
     <app-modal [headline]="selectedAxeOs?.address">
         <app-edit *ngIf="selectedAxeOs" [uri]="'http://' + selectedAxeOs.connectionAddress"></app-edit>
     </app-modal>
+
+    <p-dialog
+        header="Sync Settings to Fleet"
+        [(visible)]="syncDialogVisible"
+        [modal]="true"
+        [closable]="!isSyncingFleet"
+        [style]="{ width: '44rem', maxWidth: '95vw' }">
+        <div class="flex flex-column gap-3">
+            <div class="text-sm text-500" *ngIf="syncSourceInfo">
+                Source device: <strong class="text-900">{{ syncSourceInfo.hostname || 'Current Device' }}</strong>
+                <span *ngIf="syncLoadingSource" class="ml-2">(refreshing latest settings...)</span>
+            </div>
+
+            <div>
+                <div class="font-semibold mb-2">Configuration Groups</div>
+                <div class="flex flex-column gap-2">
+                    <div class="flex align-items-center gap-2">
+                        <p-checkbox [(ngModel)]="syncGroups.pool" [binary]="true" inputId="syncGroupPool" [disabled]="isSyncingFleet"></p-checkbox>
+                        <label for="syncGroupPool" class="cursor-pointer">Pool, Fallback &amp; Smart Failover</label>
+                    </div>
+                    <div class="flex align-items-center gap-2">
+                        <p-checkbox [(ngModel)]="syncGroups.dvfs" [binary]="true" inputId="syncGroupDvfs" [disabled]="isSyncingFleet"></p-checkbox>
+                        <label for="syncGroupDvfs" class="cursor-pointer">DVFS Profile, Target Frequency, Voltage &amp; Overclock</label>
+                    </div>
+                    <div class="flex align-items-center gap-2">
+                        <p-checkbox [(ngModel)]="syncGroups.fan" [binary]="true" inputId="syncGroupFan" [disabled]="isSyncingFleet"></p-checkbox>
+                        <label for="syncGroupFan" class="cursor-pointer">Fan Mode &amp; Target Temperature</label>
+                    </div>
+                </div>
+            </div>
+
+            <div *ngIf="syncGroups.pool" class="p-3 border-1 border-surface-border border-round flex flex-column gap-2">
+                <div class="font-semibold text-sm">Worker Suffix Policy (Preserves Peer Hostname)</div>
+                <div class="flex align-items-center gap-2">
+                    <p-radioButton name="workerSuffixMode" value="auto_hostname" [(ngModel)]="syncWorkerSuffixMode" inputId="suffixAuto" [disabled]="isSyncingFleet"></p-radioButton>
+                    <label for="suffixAuto" class="cursor-pointer text-sm">Auto-suffix using each peer's hostname (<code>&lt;base&gt;.&lt;peer-hostname&gt;</code>)</label>
+                </div>
+                <div class="flex align-items-center gap-2">
+                    <p-radioButton name="workerSuffixMode" value="preserve_suffix" [(ngModel)]="syncWorkerSuffixMode" inputId="suffixPreserve" [disabled]="isSyncingFleet"></p-radioButton>
+                    <label for="suffixPreserve" class="cursor-pointer text-sm">Preserve each peer's existing worker suffix</label>
+                </div>
+                <div class="grid mt-1">
+                    <div class="col-12 md:col-6">
+                        <label class="block text-xs text-500 mb-1">Primary Pool Password (optional)</label>
+                        <input pInputText type="password" class="w-full p-inputtext-sm" [(ngModel)]="syncStratumPassword" [disabled]="isSyncingFleet" placeholder="Leave blank to keep peer's password" />
+                    </div>
+                    <div class="col-12 md:col-6">
+                        <label class="block text-xs text-500 mb-1">Fallback Pool Password (optional)</label>
+                        <input pInputText type="password" class="w-full p-inputtext-sm" [(ngModel)]="syncFallbackStratumPassword" [disabled]="isSyncingFleet" placeholder="Leave blank to keep peer's password" />
+                    </div>
+                </div>
+            </div>
+
+            <div class="flex align-items-center gap-2">
+                <p-checkbox [(ngModel)]="syncRestartAfterSave" [binary]="true" inputId="syncRestartPeers" [disabled]="isSyncingFleet"></p-checkbox>
+                <label for="syncRestartPeers" class="cursor-pointer text-sm">Restart target peers after saving (recommended when syncing Pool settings)</label>
+            </div>
+
+            <div>
+                <div class="font-semibold mb-2">Target Peers</div>
+                <div *ngIf="syncTargets.length === 0" class="text-500 text-sm">
+                    No remote peers found in Swarm. Add or scan peers first.
+                </div>
+                <div *ngFor="let target of syncTargets" class="flex align-items-center justify-content-between py-2 border-top-1 border-surface-border gap-2">
+                    <div class="flex align-items-center gap-2">
+                        <p-checkbox [(ngModel)]="target.selected" [binary]="true" [disabled]="isSyncingFleet"></p-checkbox>
+                        <span class="font-medium">{{ target.label }}</span>
+                        <span class="text-500 text-sm">({{ target.address }})</span>
+                    </div>
+                    <span class="text-sm" [ngClass]="{
+                        'text-green-500': target.status === 'done',
+                        'text-red-500': target.status === 'error',
+                        'text-blue-500': target.status === 'syncing' || target.status === 'restarting',
+                        'text-500': target.status === 'pending'
+                    }">{{ target.message }}</span>
+                </div>
+            </div>
+
+            <div class="flex justify-content-end gap-2 mt-2">
+                <button pButton type="button" label="Close" class="p-button-text" [disabled]="isSyncingFleet" (click)="syncDialogVisible = false"></button>
+                <button
+                    pButton
+                    type="button"
+                    [label]="isSyncingFleet ? 'Syncing...' : 'Apply to Selected Peers'"
+                    icon="pi pi-check"
+                    [disabled]="isSyncingFleet || !hasSelectedSyncGroups || !hasSelectedSyncTargets || !syncSourceInfo"
+                    (click)="executeFleetSync()">
+                </button>
+            </div>
+        </div>
+    </p-dialog>
+
+    <p-dialog
+        header="Fleet OTA Update"
+        [(visible)]="otaDialogVisible"
+        [modal]="true"
+        [closable]="!isRunningFleetOta"
+        [style]="{ width: '46rem', maxWidth: '95vw' }">
+        <div class="flex flex-column gap-3">
+            <div class="text-sm text-500">
+                Select <code>www.bin</code> and/or <code>esp-miner.bin</code>. Updates run sequentially: <strong>www.bin before esp-miner.bin</strong>, remote peers first, and this browser host last.
+            </div>
+
+            <div class="grid">
+                <div class="col-12 md:col-6">
+                    <label class="block font-semibold text-sm mb-1">Web UI (www.bin)</label>
+                    <input type="file" accept=".bin" [disabled]="isRunningFleetOta" (change)="onFleetOtaFileSelected($event, 'www')" class="w-full text-sm" />
+                    <div *ngIf="otaWwwFile" class="text-xs text-500 mt-1">{{ otaWwwFile.name }} ({{ otaWwwFile.size }} bytes)</div>
+                </div>
+                <div class="col-12 md:col-6">
+                    <label class="block font-semibold text-sm mb-1">Firmware (esp-miner.bin)</label>
+                    <input type="file" accept=".bin" [disabled]="isRunningFleetOta" (change)="onFleetOtaFileSelected($event, 'firmware')" class="w-full text-sm" />
+                    <div *ngIf="otaFirmwareFile" class="text-xs text-500 mt-1">{{ otaFirmwareFile.name }} ({{ otaFirmwareFile.size }} bytes)</div>
+                </div>
+            </div>
+
+            <div>
+                <div class="font-semibold mb-2">Execution Order &amp; Target Devices</div>
+                <div *ngFor="let target of otaTargets; let idx = index" class="py-2 border-top-1 border-surface-border flex flex-column gap-1">
+                    <div class="flex align-items-center justify-content-between gap-2">
+                        <div class="flex align-items-center gap-2">
+                            <p-checkbox [(ngModel)]="target.selected" [binary]="true" [disabled]="isRunningFleetOta"></p-checkbox>
+                            <span class="text-500 text-xs">#{{ idx + 1 }}</span>
+                            <span class="font-medium">{{ target.label }}</span>
+                            <span class="text-500 text-sm">({{ target.address }})</span>
+                            <span *ngIf="target.isLocal" class="p-badge p-badge-info text-xs">Local Host (Last)</span>
+                        </div>
+                        <span class="text-sm" [ngClass]="{
+                            'text-green-500': target.status === 'done' || target.status === 'rebooting',
+                            'text-red-500': target.status === 'error',
+                            'text-blue-500': target.status === 'uploading_www' || target.status === 'uploading_fw',
+                            'text-500': target.status === 'pending'
+                        }">{{ target.message }}</span>
+                    </div>
+                    <p-progressBar
+                        *ngIf="target.status === 'uploading_www' || target.status === 'uploading_fw' || target.progress > 0"
+                        [value]="target.progress"
+                        [style]="{ height: '0.5rem' }">
+                    </p-progressBar>
+                </div>
+            </div>
+
+            <div class="flex justify-content-end gap-2 mt-2">
+                <button pButton type="button" label="Close" class="p-button-text" [disabled]="isRunningFleetOta" (click)="otaDialogVisible = false"></button>
+                <button
+                    pButton
+                    type="button"
+                    [label]="isRunningFleetOta ? 'Updating Fleet...' : 'Start Fleet OTA'"
+                    icon="pi pi-upload"
+                    [disabled]="!canStartFleetOta"
+                    (click)="executeFleetOta()">
+                </button>
+            </div>
+        </div>
+    </p-dialog>
 </div>

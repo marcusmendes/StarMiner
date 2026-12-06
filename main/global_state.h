@@ -119,6 +119,8 @@ typedef struct
     Scoreboard scoreboard;
     char mdns_hostname[64];
     char full_hostname[70];
+    bool coredump_present;
+    char coredump_summary[256];
 } SystemModule;
 
 typedef struct

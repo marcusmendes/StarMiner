@@ -154,6 +154,8 @@ static void system_api_add_config(cJSON *root, GlobalState *g) {
     cJSON_AddStringToObject(root, "ASICModel", g->DEVICE_CONFIG.family.asic.name ? g->DEVICE_CONFIG.family.asic.name : "Unknown");
     cJSON_AddNumberToObject(root, "isPSRAMAvailable", g->psram_is_available ? 1 : 0);
     cJSON_AddStringToObject(root, "resetReason", get_reset_reason_str(esp_reset_reason()));
+    cJSON_AddBoolToObject(root, "coredumpPresent", g->SYSTEM_MODULE.coredump_present);
+    cJSON_AddStringToObject(root, "coredumpSummary", g->SYSTEM_MODULE.coredump_summary);
     
     const esp_partition_t *running = esp_ota_get_running_partition();
     cJSON_AddStringToObject(root, "runningPartition", running ? running->label : "Unknown");

@@ -70,14 +70,22 @@ static void cjson_free_psram(void *ptr)
 #if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
 static void log_stored_coredump_summary(void)
 {
+    GLOBAL_STATE.SYSTEM_MODULE.coredump_present = false;
+    GLOBAL_STATE.SYSTEM_MODULE.coredump_summary[0] = '\0';
+
     if (esp_core_dump_image_check() != ESP_OK) {
         return;
     }
+
+    GLOBAL_STATE.SYSTEM_MODULE.coredump_present = true;
 
 #if CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
     esp_core_dump_summary_t *summary = (esp_core_dump_summary_t *)calloc(1, sizeof(esp_core_dump_summary_t));
     if (summary == NULL) {
         ESP_LOGW(TAG, "Stored flash coredump detected, but failed to allocate summary buffer");
+        snprintf(GLOBAL_STATE.SYSTEM_MODULE.coredump_summary,
+                 sizeof(GLOBAL_STATE.SYSTEM_MODULE.coredump_summary),
+                 "Stored flash coredump detected (summary buffer allocation failed)");
         return;
     }
 
@@ -103,6 +111,11 @@ static void log_stored_coredump_summary(void)
         }
 
         esp_reset_reason_t reason = esp_reset_reason();
+        snprintf(GLOBAL_STATE.SYSTEM_MODULE.coredump_summary,
+                 sizeof(GLOBAL_STATE.SYSTEM_MODULE.coredump_summary),
+                 "task=%s pc=0x%08" PRIx32 " cause=0x%08" PRIx32 " bt=[%s]",
+                 task_name, summary->exc_pc, summary->ex_info.exc_cause, bt_str);
+
         if (reason == ESP_RST_PANIC) {
             ESP_LOGE(TAG,
                      "Stored panic coredump: task=%s pc=0x%08" PRIx32 " cause=0x%08" PRIx32
@@ -121,11 +134,19 @@ static void log_stored_coredump_summary(void)
         }
     } else {
         ESP_LOGW(TAG, "Stored flash coredump present, but failed to parse ELF summary");
+        snprintf(GLOBAL_STATE.SYSTEM_MODULE.coredump_summary,
+                 sizeof(GLOBAL_STATE.SYSTEM_MODULE.coredump_summary),
+                 "Stored flash coredump present (reset_reason=%d, ELF summary unavailable)",
+                 (int)esp_reset_reason());
     }
 
     free(summary);
 #else
     ESP_LOGI(TAG, "Stored flash coredump detected (reset_reason=%d)", (int)esp_reset_reason());
+    snprintf(GLOBAL_STATE.SYSTEM_MODULE.coredump_summary,
+             sizeof(GLOBAL_STATE.SYSTEM_MODULE.coredump_summary),
+             "Stored flash coredump detected (reset_reason=%d)",
+             (int)esp_reset_reason());
 #endif
 }
 #endif

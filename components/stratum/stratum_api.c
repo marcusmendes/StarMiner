@@ -23,6 +23,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <pthread.h>
 
 static inline bool stratum_psram_available(void)
 {
@@ -42,24 +43,278 @@ static char * json_rpc_buffer = NULL;
 static size_t json_rpc_buffer_size = 0;
 
 static RequestTiming *request_timings = NULL;
+static StratumAckWatchdogState *s_active_watchdog = NULL;
+static pthread_mutex_t s_timing_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t s_tx_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void recompute_oldest_unacked(StratumAckWatchdogState *state)
+{
+    int64_t oldest = 0;
+    bool has_any = false;
+    for (int i = 0; i < STRATUM_WATCHDOG_MAX_PENDING; i++) {
+        if (state->pending_shares[i].active) {
+            if (!has_any || state->pending_shares[i].sent_us < oldest) {
+                oldest = state->pending_shares[i].sent_us;
+                has_any = true;
+            }
+        }
+    }
+    state->oldest_unacked_us = has_any ? oldest : 0;
+}
+
+void stratum_ack_watchdog_set_coin_block_time(StratumAckWatchdogState *state, uint32_t coin_block_time_s)
+{
+    if (!state) {
+        return;
+    }
+    bool fast_coin = (coin_block_time_s > 0 && coin_block_time_s <= 60);
+    state->rx_idle_timeout_us = fast_coin ? STRATUM_RX_IDLE_FAST_TIMEOUT_US : STRATUM_RX_IDLE_SLOW_TIMEOUT_US;
+}
+
+void stratum_ack_watchdog_init(StratumAckWatchdogState *state, int64_t now_us, uint32_t coin_block_time_s)
+{
+    if (!state) {
+        return;
+    }
+    memset(state, 0, sizeof(*state));
+    state->last_rx_us = now_us;
+    state->probe_request_id = -1;
+    stratum_ack_watchdog_set_coin_block_time(state, coin_block_time_s);
+}
+
+void stratum_ack_watchdog_record_share_tx(StratumAckWatchdogState *state, int request_id, int64_t now_us)
+{
+    if (!state || request_id < 0) {
+        return;
+    }
+
+    int free_idx = -1;
+    for (int i = 0; i < STRATUM_WATCHDOG_MAX_PENDING; i++) {
+        if (state->pending_shares[i].active) {
+            if (state->pending_shares[i].request_id == request_id) {
+                state->pending_shares[i].sent_us = now_us;
+                recompute_oldest_unacked(state);
+                return;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+
+    if (free_idx >= 0) {
+        state->pending_shares[free_idx].request_id = request_id;
+        state->pending_shares[free_idx].sent_us = now_us;
+        state->pending_shares[free_idx].active = true;
+        state->pending_share_count++;
+        recompute_oldest_unacked(state);
+    }
+}
+
+void stratum_ack_watchdog_record_share_ack(StratumAckWatchdogState *state, int request_id)
+{
+    if (!state || request_id < 0) {
+        return;
+    }
+
+    for (int i = 0; i < STRATUM_WATCHDOG_MAX_PENDING; i++) {
+        if (state->pending_shares[i].active && state->pending_shares[i].request_id == request_id) {
+            state->pending_shares[i].active = false;
+            if (state->pending_share_count > 0) {
+                state->pending_share_count--;
+            }
+            recompute_oldest_unacked(state);
+            return;
+        }
+    }
+}
+
+void stratum_ack_watchdog_record_rx(StratumAckWatchdogState *state, int64_t now_us)
+{
+    if (!state) {
+        return;
+    }
+    state->last_rx_us = now_us;
+    state->probe_sent = false;
+    state->probe_sent_us = 0;
+}
+
+void stratum_ack_watchdog_mark_probe_sent(StratumAckWatchdogState *state, int probe_request_id, int64_t now_us)
+{
+    if (!state) {
+        return;
+    }
+    state->probe_sent = true;
+    state->probe_sent_us = now_us;
+    state->probe_request_id = probe_request_id;
+}
+
+bool stratum_ack_watchdog_handle_probe_response(StratumAckWatchdogState *state, int message_id)
+{
+    if (!state || state->probe_request_id < 0 || message_id < 0) {
+        return false;
+    }
+    if (message_id != state->probe_request_id) {
+        return false;
+    }
+    state->probe_sent = false;
+    state->probe_sent_us = 0;
+    state->probe_request_id = -1;
+    return true;
+}
+
+stratum_watchdog_action_t stratum_ack_watchdog_evaluate(const StratumAckWatchdogState *state, int64_t now_us)
+{
+    if (!state) {
+        return STRATUM_WATCHDOG_ACTION_NONE;
+    }
+
+    int64_t rx_idle_us = (now_us > state->last_rx_us) ? (now_us - state->last_rx_us) : 0;
+    int64_t rx_ceiling_us = (state->rx_idle_timeout_us > 0)
+        ? state->rx_idle_timeout_us
+        : STRATUM_RX_IDLE_SLOW_TIMEOUT_US;
+
+    if (rx_idle_us >= rx_ceiling_us) {
+        return STRATUM_WATCHDOG_ACTION_RECONNECT;
+    }
+
+    if (state->pending_share_count > 0) {
+        int64_t unacked_elapsed_us = (now_us > state->oldest_unacked_us)
+            ? (now_us - state->oldest_unacked_us)
+            : 0;
+
+        if (state->probe_sent &&
+            unacked_elapsed_us >= STRATUM_ACK_RECONNECT_TIMEOUT_US &&
+            rx_idle_us >= STRATUM_ACK_RECONNECT_TIMEOUT_US &&
+            (now_us - state->probe_sent_us) >= STRATUM_ACK_PROBE_GRACE_US) {
+            return STRATUM_WATCHDOG_ACTION_RECONNECT;
+        }
+
+        if (!state->probe_sent &&
+            unacked_elapsed_us >= STRATUM_ACK_PROBE_TIMEOUT_US &&
+            rx_idle_us >= STRATUM_ACK_PROBE_TIMEOUT_US) {
+            return STRATUM_WATCHDOG_ACTION_PROBE;
+        }
+    }
+
+    return STRATUM_WATCHDOG_ACTION_NONE;
+}
+
+int stratum_ack_watchdog_next_poll_ms(const StratumAckWatchdogState *state, int64_t now_us, int max_poll_ms)
+{
+    if (!state || max_poll_ms <= 0) {
+        return max_poll_ms;
+    }
+
+    int64_t min_remaining_us = (int64_t)max_poll_ms * 1000LL;
+    int64_t rx_ceiling_us = (state->rx_idle_timeout_us > 0)
+        ? state->rx_idle_timeout_us
+        : STRATUM_RX_IDLE_SLOW_TIMEOUT_US;
+    int64_t rx_deadline_us = state->last_rx_us + rx_ceiling_us;
+    int64_t rx_rem_us = (rx_deadline_us > now_us) ? (rx_deadline_us - now_us) : 0;
+    if (rx_rem_us < min_remaining_us) {
+        min_remaining_us = rx_rem_us;
+    }
+
+    if (state->pending_share_count > 0) {
+        if (!state->probe_sent) {
+            int64_t unacked_deadline = state->oldest_unacked_us + STRATUM_ACK_PROBE_TIMEOUT_US;
+            int64_t rx_probe_deadline = state->last_rx_us + STRATUM_ACK_PROBE_TIMEOUT_US;
+            int64_t probe_deadline = (unacked_deadline > rx_probe_deadline) ? unacked_deadline : rx_probe_deadline;
+            int64_t rem_us = (probe_deadline > now_us) ? (probe_deadline - now_us) : 0;
+            if (rem_us < min_remaining_us) {
+                min_remaining_us = rem_us;
+            }
+        } else {
+            int64_t unacked_deadline = state->oldest_unacked_us + STRATUM_ACK_RECONNECT_TIMEOUT_US;
+            int64_t rx_reconn_deadline = state->last_rx_us + STRATUM_ACK_RECONNECT_TIMEOUT_US;
+            int64_t grace_deadline = state->probe_sent_us + STRATUM_ACK_PROBE_GRACE_US;
+            int64_t reconn_deadline = unacked_deadline;
+            if (rx_reconn_deadline > reconn_deadline) {
+                reconn_deadline = rx_reconn_deadline;
+            }
+            if (grace_deadline > reconn_deadline) {
+                reconn_deadline = grace_deadline;
+            }
+            int64_t rem_us = (reconn_deadline > now_us) ? (reconn_deadline - now_us) : 0;
+            if (rem_us < min_remaining_us) {
+                min_remaining_us = rem_us;
+            }
+        }
+    }
+
+    int poll_ms = (int)((min_remaining_us + 999LL) / 1000LL);
+    if (poll_ms < 50) {
+        poll_ms = 50;
+    }
+    if (poll_ms > max_poll_ms) {
+        poll_ms = max_poll_ms;
+    }
+    return poll_ms;
+}
 
 static RequestTiming* get_request_timing(int request_id) {
-    if (request_id < 0) return NULL;
+    if (request_id < 0 || request_timings == NULL) return NULL;
     int index = request_id % MAX_REQUEST_IDS;
     return &request_timings[index];
+}
+
+void STRATUM_V1_set_watchdog(StratumAckWatchdogState *watchdog)
+{
+    pthread_mutex_lock(&s_timing_mutex);
+    s_active_watchdog = watchdog;
+    pthread_mutex_unlock(&s_timing_mutex);
+}
+
+void STRATUM_V1_watchdog_set_coin_block_time(StratumAckWatchdogState *watchdog, uint32_t coin_block_time_s)
+{
+    if (!watchdog) {
+        return;
+    }
+    pthread_mutex_lock(&s_timing_mutex);
+    stratum_ack_watchdog_set_coin_block_time(watchdog, coin_block_time_s);
+    pthread_mutex_unlock(&s_timing_mutex);
+}
+
+bool STRATUM_V1_watchdog_handle_probe_response(StratumAckWatchdogState *watchdog, int message_id)
+{
+    if (!watchdog) {
+        return false;
+    }
+    pthread_mutex_lock(&s_timing_mutex);
+    bool handled = stratum_ack_watchdog_handle_probe_response(watchdog, message_id);
+    pthread_mutex_unlock(&s_timing_mutex);
+    return handled;
+}
+
+void STRATUM_V1_clear_request_timings(void)
+{
+    pthread_mutex_lock(&s_timing_mutex);
+    if (request_timings != NULL) {
+        for (int i = 0; i < MAX_REQUEST_IDS; i++) {
+            request_timings[i].timestamp_us = 0;
+            request_timings[i].tracking = false;
+        }
+    }
+    pthread_mutex_unlock(&s_timing_mutex);
 }
 
 float STRATUM_V1_get_response_time_ms(int request_id, int64_t receive_time_us)
 {
     if (request_id < 0) return -1.0;
-    
+
+    pthread_mutex_lock(&s_timing_mutex);
     RequestTiming *timing = get_request_timing(request_id);
     if (!timing || !timing->tracking) {
+        pthread_mutex_unlock(&s_timing_mutex);
         return -1.0;
     }
-    
+
     float response_time = (receive_time_us - timing->timestamp_us) / 1000.0f;
     timing->tracking = false;
+    if (s_active_watchdog != NULL) {
+        stratum_ack_watchdog_record_share_ack(s_active_watchdog, request_id);
+    }
+    pthread_mutex_unlock(&s_timing_mutex);
     return response_time;
 }
 
@@ -172,7 +427,10 @@ static void realloc_json_buffer(size_t len)
     json_rpc_buffer_size = new;
 }
 
-char * STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport)
+char * STRATUM_V1_receive_jsonrpc_line_ex(esp_transport_handle_t transport,
+                                          StratumAckWatchdogState *watchdog,
+                                          stratum_get_uid_fn get_uid_fn,
+                                          void *uid_ctx)
 {
     if (json_rpc_buffer == NULL) {
         STRATUM_V1_initialize_buffer();
@@ -182,8 +440,15 @@ char * STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport)
     int nbytes;
 
     while (!strstr(json_rpc_buffer, "\n")) {
+        int poll_ms = TRANSPORT_TIMEOUT_MS;
+        if (watchdog != NULL) {
+            pthread_mutex_lock(&s_timing_mutex);
+            poll_ms = stratum_ack_watchdog_next_poll_ms(watchdog, esp_timer_get_time(), TRANSPORT_TIMEOUT_MS);
+            pthread_mutex_unlock(&s_timing_mutex);
+        }
+
         memset(recv_buffer, 0, BUFFER_SIZE);
-        nbytes = esp_transport_read(transport, recv_buffer, BUFFER_SIZE - 1, TRANSPORT_TIMEOUT_MS);
+        nbytes = esp_transport_read(transport, recv_buffer, BUFFER_SIZE - 1, poll_ms);
         if (nbytes < 0) {
             const char *err_str;
             switch(nbytes) {
@@ -208,8 +473,52 @@ char * STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport)
             return NULL;
         }
         if (nbytes > 0) {
+            if (watchdog != NULL) {
+                pthread_mutex_lock(&s_timing_mutex);
+                stratum_ack_watchdog_record_rx(watchdog, esp_timer_get_time());
+                pthread_mutex_unlock(&s_timing_mutex);
+            }
             realloc_json_buffer(nbytes);
             strncat(json_rpc_buffer, recv_buffer, nbytes);
+        } else if (watchdog != NULL) {
+            int64_t now_us = esp_timer_get_time();
+            pthread_mutex_lock(&s_timing_mutex);
+            stratum_watchdog_action_t action = stratum_ack_watchdog_evaluate(watchdog, now_us);
+            pthread_mutex_unlock(&s_timing_mutex);
+
+            if (action == STRATUM_WATCHDOG_ACTION_PROBE) {
+                int probe_uid = get_uid_fn ? get_uid_fn(uid_ctx) : -1;
+                if (probe_uid >= 0) {
+                    pthread_mutex_lock(&s_timing_mutex);
+                    stratum_ack_watchdog_mark_probe_sent(watchdog, probe_uid, now_us);
+                    pthread_mutex_unlock(&s_timing_mutex);
+
+                    ESP_LOGW(TAG, "No Stratum RX/ACK for >=10s with pending share, sending mining.ping probe (id=%d)", probe_uid);
+                    int ping_ret = STRATUM_V1_send_ping(transport, probe_uid);
+                    if (ping_ret < 0) {
+                        ESP_LOGE(TAG, "Failed to send mining.ping probe (ret=%d), aborting connection", ping_ret);
+                        if (json_rpc_buffer) {
+                            free(json_rpc_buffer);
+                            json_rpc_buffer = NULL;
+                        }
+                        return NULL;
+                    }
+                }
+            } else if (action == STRATUM_WATCHDOG_ACTION_RECONNECT) {
+                pthread_mutex_lock(&s_timing_mutex);
+                uint16_t pending = watchdog->pending_share_count;
+                bool probe_sent = watchdog->probe_sent;
+                int64_t rx_idle_ms = (now_us - watchdog->last_rx_us) / 1000LL;
+                pthread_mutex_unlock(&s_timing_mutex);
+
+                ESP_LOGE(TAG, "Stratum RX/ACK watchdog timeout (rx_idle=%lld ms, pending_shares=%u, probe_sent=%d), reconnecting",
+                         (long long)rx_idle_ms, pending, probe_sent);
+                if (json_rpc_buffer) {
+                    free(json_rpc_buffer);
+                    json_rpc_buffer = NULL;
+                }
+                return NULL;
+            }
         }
     }
 
@@ -228,6 +537,11 @@ char * STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport)
         }
     }
     return line;
+}
+
+char * STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport)
+{
+    return STRATUM_V1_receive_jsonrpc_line_ex(transport, NULL, NULL, NULL);
 }
 
 void STRATUM_V1_reset_message(StratumApiV1Message *message)
@@ -654,7 +968,15 @@ void STRATUM_V1_free_mining_notify(mining_notify * params)
     free(params);
 }
 
-static void stamp_tx(int request_id, uint64_t timestamp_us)
+static int stratum_tx_write(esp_transport_handle_t transport, const char *msg)
+{
+    pthread_mutex_lock(&s_tx_mutex);
+    int ret = esp_transport_write(transport, msg, strlen(msg), TRANSPORT_TIMEOUT_MS);
+    pthread_mutex_unlock(&s_tx_mutex);
+    return ret;
+}
+
+static void stamp_tx_locked(int request_id, uint64_t timestamp_us)
 {
     if (request_id >= 1) {
         RequestTiming *timing = get_request_timing(request_id);
@@ -686,7 +1008,7 @@ int STRATUM_V1_subscribe(esp_transport_handle_t transport, int send_uid, const c
         send_uid, model, version);
     debug_stratum_tx(subscribe_msg);
 
-    return esp_transport_write(transport, subscribe_msg, strlen(subscribe_msg), TRANSPORT_TIMEOUT_MS);
+    return stratum_tx_write(transport, subscribe_msg);
 }
 
 int STRATUM_V1_suggest_difficulty(esp_transport_handle_t transport, int send_uid, uint32_t difficulty)
@@ -697,7 +1019,7 @@ int STRATUM_V1_suggest_difficulty(esp_transport_handle_t transport, int send_uid
         send_uid, difficulty);
     debug_stratum_tx(difficulty_msg);
 
-    return esp_transport_write(transport, difficulty_msg, strlen(difficulty_msg), TRANSPORT_TIMEOUT_MS);
+    return stratum_tx_write(transport, difficulty_msg);
 }
 
 int STRATUM_V1_extranonce_subscribe(esp_transport_handle_t transport, int send_uid)
@@ -708,7 +1030,7 @@ int STRATUM_V1_extranonce_subscribe(esp_transport_handle_t transport, int send_u
         send_uid);
     debug_stratum_tx(extranonce_msg);
 
-    return esp_transport_write(transport, extranonce_msg, strlen(extranonce_msg), TRANSPORT_TIMEOUT_MS);
+    return stratum_tx_write(transport, extranonce_msg);
 }
 
 int STRATUM_V1_authorize(esp_transport_handle_t transport, int send_uid, const char * username, const char * pass)
@@ -719,7 +1041,7 @@ int STRATUM_V1_authorize(esp_transport_handle_t transport, int send_uid, const c
         send_uid, username, pass);
     debug_stratum_tx(authorize_msg);
 
-    return esp_transport_write(transport, authorize_msg, strlen(authorize_msg), TRANSPORT_TIMEOUT_MS);
+    return stratum_tx_write(transport, authorize_msg);
 }
 
 int STRATUM_V1_pong(esp_transport_handle_t transport, int message_id)
@@ -730,7 +1052,18 @@ int STRATUM_V1_pong(esp_transport_handle_t transport, int message_id)
         message_id);
     debug_stratum_tx(pong_msg);
     
-    return esp_transport_write(transport, pong_msg, strlen(pong_msg), TRANSPORT_TIMEOUT_MS);
+    return stratum_tx_write(transport, pong_msg);
+}
+
+int STRATUM_V1_send_ping(esp_transport_handle_t transport, int send_uid)
+{
+    char ping_msg[BUFFER_SIZE];
+    snprintf(ping_msg, sizeof(ping_msg),
+        "{\"id\":%d,\"method\":\"mining.ping\",\"params\":[]}\n",
+        send_uid);
+    debug_stratum_tx(ping_msg);
+
+    return stratum_tx_write(transport, ping_msg);
 }
 
 int STRATUM_V1_send_version(esp_transport_handle_t transport, int message_id)
@@ -743,7 +1076,7 @@ int STRATUM_V1_send_version(esp_transport_handle_t transport, int message_id)
         message_id, version);
     debug_stratum_tx(version_msg);
     
-    return esp_transport_write(transport, version_msg, strlen(version_msg), TRANSPORT_TIMEOUT_MS);
+    return stratum_tx_write(transport, version_msg);
 }
 
 /// @param transport Transport to write to
@@ -764,7 +1097,7 @@ int STRATUM_V1_submit_share(esp_transport_handle_t transport, int send_uid, cons
         "{\"id\":%d,\"method\":\"mining.submit\",\"params\":[\"%s\",\"%s\",\"%s\",\"%08lx\",\"%08lx\",\"%08lx\"]}\n",
         send_uid, username, job_id, extranonce_2, ntime, nonce, version_bits);
 
-    int ret = esp_transport_write(transport, submit_msg, strlen(submit_msg), TRANSPORT_TIMEOUT_MS);
+    int ret = stratum_tx_write(transport, submit_msg);
 
     uint64_t now = esp_timer_get_time();
     if (out_sent_time_us) {
@@ -772,8 +1105,15 @@ int STRATUM_V1_submit_share(esp_transport_handle_t transport, int send_uid, cons
     }
 
     debug_stratum_tx(submit_msg);
-    
-    stamp_tx(send_uid, now);
+
+    if (ret >= 0) {
+        pthread_mutex_lock(&s_timing_mutex);
+        stamp_tx_locked(send_uid, now);
+        if (s_active_watchdog != NULL) {
+            stratum_ack_watchdog_record_share_tx(s_active_watchdog, send_uid, (int64_t)now);
+        }
+        pthread_mutex_unlock(&s_timing_mutex);
+    }
 
     return ret;
 }
@@ -786,5 +1126,5 @@ int STRATUM_V1_configure_version_rolling(esp_transport_handle_t transport, int s
         send_uid);
     debug_stratum_tx(configure_msg);
 
-    return esp_transport_write(transport, configure_msg, strlen(configure_msg), TRANSPORT_TIMEOUT_MS);
+    return stratum_tx_write(transport, configure_msg);
 }

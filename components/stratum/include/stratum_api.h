@@ -79,11 +79,68 @@ typedef struct {
     bool tracking;
 } RequestTiming;
 
+#define STRATUM_ACK_PROBE_TIMEOUT_US       (10LL * 1000000LL)
+#define STRATUM_ACK_RECONNECT_TIMEOUT_US   (15LL * 1000000LL)
+#define STRATUM_ACK_PROBE_GRACE_US         (5LL * 1000000LL)
+#define STRATUM_RX_IDLE_FAST_TIMEOUT_US    (60LL * 1000000LL)
+#define STRATUM_RX_IDLE_SLOW_TIMEOUT_US    (180LL * 1000000LL)
+#define STRATUM_WATCHDOG_MAX_PENDING       64
+
+typedef enum {
+    STRATUM_WATCHDOG_ACTION_NONE = 0,
+    STRATUM_WATCHDOG_ACTION_PROBE = 1,
+    STRATUM_WATCHDOG_ACTION_RECONNECT = 2,
+} stratum_watchdog_action_t;
+
+typedef struct {
+    int request_id;
+    int64_t sent_us;
+    bool active;
+} StratumWatchdogPendingShare;
+
+typedef struct {
+    int64_t oldest_unacked_us;
+    int64_t last_rx_us;
+    int64_t probe_sent_us;
+    int64_t rx_idle_timeout_us;
+    bool probe_sent;
+    int probe_request_id;
+    uint16_t pending_share_count;
+    StratumWatchdogPendingShare pending_shares[STRATUM_WATCHDOG_MAX_PENDING];
+} StratumAckWatchdogState;
+
+typedef int (*stratum_get_uid_fn)(void *ctx);
+
+void stratum_ack_watchdog_init(StratumAckWatchdogState *state, int64_t now_us, uint32_t coin_block_time_s);
+void stratum_ack_watchdog_set_coin_block_time(StratumAckWatchdogState *state, uint32_t coin_block_time_s);
+void stratum_ack_watchdog_record_share_tx(StratumAckWatchdogState *state, int request_id, int64_t now_us);
+void stratum_ack_watchdog_record_share_ack(StratumAckWatchdogState *state, int request_id);
+void stratum_ack_watchdog_record_rx(StratumAckWatchdogState *state, int64_t now_us);
+void stratum_ack_watchdog_mark_probe_sent(StratumAckWatchdogState *state, int probe_request_id, int64_t now_us);
+bool stratum_ack_watchdog_handle_probe_response(StratumAckWatchdogState *state, int message_id);
+stratum_watchdog_action_t stratum_ack_watchdog_evaluate(const StratumAckWatchdogState *state, int64_t now_us);
+int stratum_ack_watchdog_next_poll_ms(const StratumAckWatchdogState *state, int64_t now_us, int max_poll_ms);
+
 esp_transport_handle_t STRATUM_V1_transport_init(tls_mode tls, char * cert);
 
 void STRATUM_V1_initialize_buffer();
 
 char *STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport);
+
+char *STRATUM_V1_receive_jsonrpc_line_ex(esp_transport_handle_t transport,
+                                         StratumAckWatchdogState *watchdog,
+                                         stratum_get_uid_fn get_uid_fn,
+                                         void *uid_ctx);
+
+void STRATUM_V1_set_watchdog(StratumAckWatchdogState *watchdog);
+
+void STRATUM_V1_watchdog_set_coin_block_time(StratumAckWatchdogState *watchdog, uint32_t coin_block_time_s);
+
+bool STRATUM_V1_watchdog_handle_probe_response(StratumAckWatchdogState *watchdog, int message_id);
+
+void STRATUM_V1_clear_request_timings(void);
+
+int STRATUM_V1_send_ping(esp_transport_handle_t transport, int send_uid);
 
 int STRATUM_V1_subscribe(esp_transport_handle_t transport, int send_uid, const char * model);
 

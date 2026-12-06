@@ -51,13 +51,10 @@ void *queue_dequeue(work_queue *queue)
     return next_work;
 }
 
-void *queue_dequeue_timeout(work_queue *queue, int timeout_ms)
+static bool queue_wait_not_empty_locked(work_queue *queue, int timeout_ms)
 {
-    pthread_mutex_lock(&queue->lock);
-
     if (queue->count == 0 && timeout_ms <= 0) {
-        pthread_mutex_unlock(&queue->lock);
-        return NULL;
+        return false;
     }
 
     struct timespec timeout_time;
@@ -78,11 +75,33 @@ void *queue_dequeue_timeout(work_queue *queue, int timeout_ms)
     while (queue->count == 0)
     {
         int result = pthread_cond_timedwait(&queue->not_empty, &queue->lock, &timeout_time);
-        if (result == ETIMEDOUT) {
-            // Timeout occurred, return NULL
-            pthread_mutex_unlock(&queue->lock);
-            return NULL;
+        if (result == ETIMEDOUT && queue->count == 0) {
+            return false;
         }
+    }
+
+    return true;
+}
+
+static void queue_free_item(work_queue *queue, void *item)
+{
+    if (!item) {
+        return;
+    }
+    if (queue->free_fn) {
+        queue->free_fn(item);
+    } else {
+        free(item);
+    }
+}
+
+void *queue_dequeue_timeout(work_queue *queue, int timeout_ms)
+{
+    pthread_mutex_lock(&queue->lock);
+
+    if (!queue_wait_not_empty_locked(queue, timeout_ms)) {
+        pthread_mutex_unlock(&queue->lock);
+        return NULL;
     }
 
     void *next_work = queue->buffer[queue->head];
@@ -95,6 +114,46 @@ void *queue_dequeue_timeout(work_queue *queue, int timeout_ms)
     return next_work;
 }
 
+void *queue_dequeue_latest_timeout(work_queue *queue, int timeout_ms,
+                                   bool (*is_clean_fn)(const void *),
+                                   bool *out_any_clean)
+{
+    if (out_any_clean) {
+        *out_any_clean = false;
+    }
+
+    pthread_mutex_lock(&queue->lock);
+
+    if (!queue_wait_not_empty_locked(queue, timeout_ms)) {
+        pthread_mutex_unlock(&queue->lock);
+        return NULL;
+    }
+
+    void *latest = queue->buffer[queue->head];
+    queue->head = (queue->head + 1) % QUEUE_SIZE;
+    queue->count--;
+    bool any_clean = (is_clean_fn != NULL) ? is_clean_fn(latest) : false;
+
+    while (queue->count > 0) {
+        queue_free_item(queue, latest);
+        latest = queue->buffer[queue->head];
+        queue->head = (queue->head + 1) % QUEUE_SIZE;
+        queue->count--;
+        if (is_clean_fn != NULL && is_clean_fn(latest)) {
+            any_clean = true;
+        }
+    }
+
+    if (out_any_clean) {
+        *out_any_clean = any_clean;
+    }
+
+    pthread_cond_broadcast(&queue->not_full);
+    pthread_mutex_unlock(&queue->lock);
+
+    return latest;
+}
+
 void queue_clear(work_queue *queue)
 {
     pthread_mutex_lock(&queue->lock);
@@ -102,11 +161,7 @@ void queue_clear(work_queue *queue)
     while (queue->count > 0)
     {
         void *next_work = queue->buffer[queue->head];
-        if (queue->free_fn) {
-            queue->free_fn(next_work);
-        } else {
-            free(next_work);
-        }
+        queue_free_item(queue, next_work);
         queue->head = (queue->head + 1) % QUEUE_SIZE;
         queue->count--;
     }

@@ -159,8 +159,16 @@ void ASIC_result_task(void *pvParameters)
             }
         }
 
-        //log the ASIC response
-        ESP_LOGI(TAG, "ID: %s, ASIC nr: %d, Core: %d/%d, ver: %08" PRIX32 " Nonce %08" PRIX32 " diff %.1f of %g.", job_snapshot.jobid, asic_result->asic_nr, asic_result->core_id, asic_result->small_core_id, asic_result->rolled_version, asic_result->nonce, nonce_diff, job_snapshot.pool_diff);
+        // Log qualified pool shares at INFO and sub-pool hardware nonces at DEBUG
+        if (nonce_diff >= job_snapshot.pool_diff) {
+            ESP_LOGI(TAG, "ID: %s, ASIC nr: %d, Core: %d/%d, ver: %08" PRIX32 " Nonce %08" PRIX32 " diff %.1f of %g.",
+                     job_snapshot.jobid, asic_result->asic_nr, asic_result->core_id, asic_result->small_core_id,
+                     asic_result->rolled_version, asic_result->nonce, nonce_diff, job_snapshot.pool_diff);
+        } else {
+            ESP_LOGD(TAG, "ID: %s, ASIC nr: %d, Core: %d/%d, ver: %08" PRIX32 " Nonce %08" PRIX32 " diff %.1f of %g.",
+                     job_snapshot.jobid, asic_result->asic_nr, asic_result->core_id, asic_result->small_core_id,
+                     asic_result->rolled_version, asic_result->nonce, nonce_diff, job_snapshot.pool_diff);
+        }
 
         SYSTEM_notify_found_nonce(GLOBAL_STATE, nonce_diff, job_snapshot.target);
 

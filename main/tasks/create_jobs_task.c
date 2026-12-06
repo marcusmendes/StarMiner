@@ -50,6 +50,31 @@ static void free_work_item(GlobalState *GLOBAL_STATE, void *work, stratum_protoc
     }
 }
 
+static GlobalState *s_coalesce_gs = NULL;
+static stratum_protocol_t s_coalesce_protocol = STRATUM_PROTOCOL_UNKNOWN;
+
+static bool work_item_is_clean(const void *work, GlobalState *gs, stratum_protocol_t protocol)
+{
+    if (!work) {
+        return false;
+    }
+    if (protocol == STRATUM_PROTOCOL_V2) {
+        if (stratum_v2_is_extended_channel(gs)) {
+            return ((const sv2_ext_job_t *)work)->clean_jobs;
+        }
+        return ((const sv2_job_t *)work)->clean_jobs;
+    }
+    return ((const mining_notify *)work)->clean_jobs;
+}
+
+static bool coalesce_work_is_clean(const void *work)
+{
+    if (!s_coalesce_gs || s_coalesce_gs->stratum_protocol != s_coalesce_protocol) {
+        return false;
+    }
+    return work_item_is_clean(work, s_coalesce_gs, s_coalesce_protocol);
+}
+
 void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
@@ -114,6 +139,30 @@ void create_jobs_task(void *pvParameters)
                 continue;
             }
 
+            // Coalesce any additional queued items in a burst down to the newest job,
+            // preserving clean_jobs = true if any discarded item required a clean flush.
+            bool any_clean = work_item_is_clean(new_work, GLOBAL_STATE, current_work_protocol);
+            s_coalesce_gs = GLOBAL_STATE;
+            s_coalesce_protocol = current_work_protocol;
+            bool tail_clean = false;
+            void *newer_work = queue_dequeue_latest_timeout(&GLOBAL_STATE->stratum_queue, 0,
+                                                            coalesce_work_is_clean, &tail_clean);
+            if (newer_work != NULL) {
+                active_protocol = GLOBAL_STATE->stratum_protocol;
+                if (active_protocol != current_work_protocol) {
+                    ESP_LOGW(TAG, "Protocol switch detected during burst coalescing, discarding stale items");
+                    free_work_item(GLOBAL_STATE, new_work, current_work_protocol);
+                    free(newer_work);
+                    current_work_protocol = active_protocol;
+                    timeout_ms = ASIC_get_asic_job_frequency_ms(GLOBAL_STATE);
+                    continue;
+                }
+                free_work_item(GLOBAL_STATE, new_work, current_work_protocol);
+                new_work = newer_work;
+                any_clean = any_clean || tail_clean;
+                ESP_LOGD(TAG, "Coalesced queued work burst to newest job (clean=%d)", any_clean);
+            }
+
             // Protocol unchanged — item matches current_work_protocol. Safe to cast.
             if (current_work_protocol == STRATUM_PROTOCOL_V2) {
                 if (stratum_v2_is_extended_channel(GLOBAL_STATE)) {
@@ -141,18 +190,8 @@ void create_jobs_task(void *pvParameters)
 
             extranonce_2 = 0;
 
-            // Check clean_jobs flag
-            bool clean;
-            if (current_work_protocol == STRATUM_PROTOCOL_V2) {
-                if (stratum_v2_is_extended_channel(GLOBAL_STATE)) {
-                    clean = ((sv2_ext_job_t *)current_work)->clean_jobs;
-                } else {
-                    clean = ((sv2_job_t *)current_work)->clean_jobs;
-                }
-            } else {
-                clean = ((mining_notify *)current_work)->clean_jobs;
-            }
-            if (!clean) {
+            // Check clean_jobs flag (preserving clean_jobs = true from any coalesced burst item)
+            if (!any_clean) {
                 continue;
             }
         } else {

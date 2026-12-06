@@ -57,6 +57,11 @@ static int stratum_get_next_uid(GlobalState * GLOBAL_STATE)
     return uid;
 }
 
+static int stratum_v1_get_uid_cb(void *ctx)
+{
+    return stratum_get_next_uid((GlobalState *)ctx);
+}
+
 
 static void stratum_v1_reset_uid(GlobalState *GLOBAL_STATE)
 {
@@ -69,6 +74,7 @@ static void stratum_v1_reset_uid(GlobalState *GLOBAL_STATE)
 void stratum_v1_close_connection(GlobalState *GLOBAL_STATE)
 {
     ESP_LOGE(TAG, "Shutting down socket and restarting...");
+    STRATUM_V1_set_watchdog(NULL);
     taskENTER_CRITICAL(&GLOBAL_STATE->stratum_mux);
     esp_transport_handle_t transport = GLOBAL_STATE->transport;
     GLOBAL_STATE->transport = NULL;
@@ -333,6 +339,11 @@ void stratum_v1_task(void *pvParameters)
         //mining.authorize - ID: 3
         STRATUM_V1_authorize(GLOBAL_STATE->transport, authorize_message_id, username, password);
 
+        STRATUM_V1_clear_request_timings();
+        StratumAckWatchdogState ack_watchdog;
+        stratum_ack_watchdog_init(&ack_watchdog, esp_timer_get_time(), GLOBAL_STATE->coin_block_time_s);
+        STRATUM_V1_set_watchdog(&ack_watchdog);
+
         char last_prev_hash[65] = {0};
         while (1) {
             // Check if coordinator wants us to shut down
@@ -343,7 +354,11 @@ void stratum_v1_task(void *pvParameters)
                 vTaskDelete(NULL);
             }
 
-            char *line = STRATUM_V1_receive_jsonrpc_line(GLOBAL_STATE->transport);
+            STRATUM_V1_watchdog_set_coin_block_time(&ack_watchdog, GLOBAL_STATE->coin_block_time_s);
+            char *line = STRATUM_V1_receive_jsonrpc_line_ex(GLOBAL_STATE->transport,
+                                                            &ack_watchdog,
+                                                            stratum_v1_get_uid_cb,
+                                                            GLOBAL_STATE);
             if (!line) {
                 ESP_LOGE(TAG, "Failed to receive JSON-RPC line, reconnecting...");
                 if (!protocol_coordinator_v1_should_shutdown()) {
@@ -373,7 +388,12 @@ void stratum_v1_task(void *pvParameters)
 
             bool reconnect_requested = false;
             if (!STRATUM_V1_parse(&stratum_api_v1_message, line)) {
-                ESP_LOGE(TAG, "Failed to parse Stratum message, ignoring");
+                if (STRATUM_V1_watchdog_handle_probe_response(&ack_watchdog, stratum_api_v1_message.message_id)) {
+                    ESP_LOGD(TAG, "Received non-standard mining.ping probe reply (id=%d)", stratum_api_v1_message.message_id);
+                    retry_attempts = 0;
+                } else {
+                    ESP_LOGE(TAG, "Failed to parse Stratum message, ignoring");
+                }
                 STRATUM_V1_reset_message(&stratum_api_v1_message);
                 free(line);
                 continue;
@@ -488,8 +508,19 @@ void stratum_v1_task(void *pvParameters)
 
                 case CLIENT_GET_VERSION:
                     STRATUM_V1_send_version(GLOBAL_STATE->transport, stratum_api_v1_message.message_id);
-                    break;                case STRATUM_RESULT:
+                    break;
+
+                case STRATUM_RESULT:
                     {
+                        if (STRATUM_V1_watchdog_handle_probe_response(&ack_watchdog, stratum_api_v1_message.message_id)) {
+                            ESP_LOGD(TAG, "Received mining.ping probe response (id=%d, success=%d%s%s)",
+                                     stratum_api_v1_message.message_id,
+                                     stratum_api_v1_message.response_success,
+                                     stratum_api_v1_message.error_str ? ", error=" : "",
+                                     stratum_api_v1_message.error_str ? stratum_api_v1_message.error_str : "");
+                            retry_attempts = 0;
+                            break;
+                        }
                         float response_time_ms = STRATUM_V1_get_response_time_ms(stratum_api_v1_message.message_id, receive_time_us);
                         if (response_time_ms >= 0) {
                             bool accepted = stratum_api_v1_message.response_success;

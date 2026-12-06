@@ -2,6 +2,7 @@
 #define WORK_QUEUE_H
 
 #include <pthread.h>
+#include <stdbool.h>
 
 #define QUEUE_SIZE 12
 
@@ -21,6 +22,9 @@ void queue_init(work_queue *queue);
 void queue_enqueue(work_queue *queue, void *new_work);
 void *queue_dequeue(work_queue *queue);
 void *queue_dequeue_timeout(work_queue *queue, int timeout_ms);
+void *queue_dequeue_latest_timeout(work_queue *queue, int timeout_ms,
+                                   bool (*is_clean_fn)(const void *),
+                                   bool *out_any_clean);
 void queue_clear(work_queue *queue);
 
 #endif // WORK_QUEUE_H

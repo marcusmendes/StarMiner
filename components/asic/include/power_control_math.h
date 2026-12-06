@@ -27,6 +27,9 @@ extern "C" {
 #define PCM_DVFS_PERFORMANCE_MAX_FREQ_MHZ 675.0f
 #define PCM_DVFS_ADAPTIVE_MIN_FREQ_MHZ    500.0f
 #define PCM_DVFS_ADAPTIVE_MAX_FREQ_MHZ    675.0f
+#define PCM_DVFS_ADAPTIVE_OC_MAX_FREQ_MHZ 775.0f
+#define PCM_DVFS_ADAPTIVE_MIN_VCORE_MV    1050
+#define PCM_DVFS_ADAPTIVE_MAX_VCORE_MV    1250
 
 #define PCM_DVFS_FREQ_STEP_MHZ            12.5f
 #define PCM_DVFS_VCORE_STEP_DOWN_MV       5
@@ -113,16 +116,30 @@ typedef enum {
 uint16_t pcm_clamp_vcore_mv(int32_t voltage_mv);
 
 /**
- * @brief Outputs frequency envelope bounds for DVFS profiles 1..3.
+ * @brief Outputs frequency envelope bounds for DVFS profiles 1..4 (Adaptive uses 675 MHz ceiling).
  *
  * @return true if profile has enforced DVFS bounds, false for Manual/unknown.
  */
 bool pcm_get_dvfs_freq_bounds(uint16_t profile, float * min_freq, float * max_freq);
 
 /**
+ * @brief Outputs frequency envelope bounds for DVFS profiles 1..4, unlocking 775 MHz for Adaptive
+ *        only when overclock_enabled is true.
+ */
+bool pcm_get_dvfs_freq_bounds_ex(uint16_t profile, bool overclock_enabled, float * min_freq, float * max_freq);
+
+/**
  * @brief Computes base target frequency after applying and clamping DVFS offset.
  */
 float pcm_compute_dvfs_base_freq(uint16_t profile, float target_frequency_mhz, float dvfs_freq_offset_mhz);
+
+/**
+ * @brief Computes base target frequency with overclock-aware DVFS ceiling.
+ */
+float pcm_compute_dvfs_base_freq_ex(uint16_t profile,
+                                    bool overclock_enabled,
+                                    float target_frequency_mhz,
+                                    float dvfs_freq_offset_mhz);
 
 /**
  * @brief Computes effective ASIC frequency with thermal/watchdog offsets and 400 MHz floor.
@@ -132,6 +149,16 @@ float pcm_compute_effective_freq(uint16_t profile,
                                  float dvfs_freq_offset_mhz,
                                  float thermal_offset_mhz,
                                  float watchdog_freq_offset_mhz);
+
+/**
+ * @brief Computes effective ASIC frequency with overclock-aware DVFS ceiling.
+ */
+float pcm_compute_effective_freq_ex(uint16_t profile,
+                                    bool overclock_enabled,
+                                    float target_frequency_mhz,
+                                    float dvfs_freq_offset_mhz,
+                                    float thermal_offset_mhz,
+                                    float watchdog_freq_offset_mhz);
 
 /**
  * @brief Computes effective VCore with DVFS, thermal, and Vdroop offsets clamped to safety limits.
@@ -266,6 +293,43 @@ bool pcm_rtc_diag_restore_or_reset(PcmRtcDiagnostics * diag,
                                    uint16_t target_voltage_mv,
                                    uint16_t dvfs_profile);
 
+#define PCM_WARM_START_STABILITY_US   (30LL * 60LL * 1000000LL)
+#define PCM_WARM_START_COOLDOWN_US    (60LL * 60LL * 1000000LL)
+
+typedef struct {
+    float best_freq_mhz;
+    uint16_t best_vcore_mv;
+    uint32_t fingerprint_crc32;
+} PcmAdaptiveWarmStart;
+
+/**
+ * @brief Computes deterministic CRC32 fingerprint over Adaptive Warm-Start configuration inputs.
+ */
+uint32_t pcm_adaptive_warm_start_fingerprint(float target_frequency_mhz,
+                                             uint16_t target_voltage_mv,
+                                             uint16_t dvfs_profile,
+                                             bool overclock_enabled);
+
+/**
+ * @brief Validates a persisted Adaptive Warm-Start record against bounds and current config fingerprint.
+ */
+bool pcm_adaptive_warm_start_is_valid(const PcmAdaptiveWarmStart * warm_start,
+                                      float target_frequency_mhz,
+                                      uint16_t target_voltage_mv,
+                                      uint16_t dvfs_profile,
+                                      bool overclock_enabled);
+
+/**
+ * @brief Returns true when Adaptive safe point changed and both 30 min dwell and 60 min NVS cooldown elapsed.
+ */
+bool pcm_adaptive_warm_start_should_persist(float candidate_freq_mhz,
+                                            uint16_t candidate_vcore_mv,
+                                            float persisted_freq_mhz,
+                                            uint16_t persisted_vcore_mv,
+                                            int64_t stable_since_us,
+                                            int64_t last_persist_us,
+                                            int64_t now_us);
+
 /**
  * @brief Resets all domain EWMA ratios to 1.0f and unilateral CUSUM accumulators to 0.0f.
  */
@@ -351,6 +415,11 @@ void pcm_pmbus_format_fault_message(uint16_t status_word,
                                     bool repeated,
                                     char * out_buf,
                                     size_t out_len);
+
+/**
+ * @brief Converts a voltage in Volts to ULINEAR16 mantissa using nearest-integer rounding (lroundf).
+ */
+uint16_t pcm_float_to_ulinear16(float value, int exponent);
 
 #ifdef __cplusplus
 }

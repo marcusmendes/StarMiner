@@ -61,12 +61,22 @@ TEST_CASE("Effective frequency enforces 400 MHz floor and DVFS profile envelopes
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 550.0f, pcm_compute_dvfs_base_freq(PCM_DVFS_PROFILE_PERFORMANCE, 500.0f, 0.0f));
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 675.0f, pcm_compute_dvfs_base_freq(PCM_DVFS_PROFILE_PERFORMANCE, 650.0f, 50.0f));
 
-    // Profile 4 (Adaptive): [500, 675] MHz
+    // Profile 4 (Adaptive): [500, 675] MHz by default, [500, 775] MHz when Overclock Mode is enabled
     TEST_ASSERT_TRUE(pcm_get_dvfs_freq_bounds(PCM_DVFS_PROFILE_ADAPTIVE, &min_freq, &max_freq));
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 500.0f, min_freq);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 675.0f, max_freq);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 500.0f, pcm_compute_dvfs_base_freq(PCM_DVFS_PROFILE_ADAPTIVE, 475.0f, 0.0f));
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 675.0f, pcm_compute_dvfs_base_freq(PCM_DVFS_PROFILE_ADAPTIVE, 650.0f, 50.0f));
+
+    TEST_ASSERT_TRUE(pcm_get_dvfs_freq_bounds_ex(PCM_DVFS_PROFILE_ADAPTIVE, true, &min_freq, &max_freq));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 500.0f, min_freq);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 775.0f, max_freq);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 750.0f, pcm_compute_dvfs_base_freq_ex(PCM_DVFS_PROFILE_ADAPTIVE, true, 625.0f, 125.0f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 775.0f, pcm_compute_dvfs_base_freq_ex(PCM_DVFS_PROFILE_ADAPTIVE, true, 625.0f, 200.0f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 762.5f, pcm_compute_effective_freq_ex(PCM_DVFS_PROFILE_ADAPTIVE, true, 625.0f, 150.0f, 12.5f, 0.0f));
+    // Non-Adaptive profiles stay capped even with overclock_enabled == true
+    TEST_ASSERT_TRUE(pcm_get_dvfs_freq_bounds_ex(PCM_DVFS_PROFILE_PERFORMANCE, true, &min_freq, &max_freq));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 675.0f, max_freq);
 
     // Effective frequency applies thermal and watchdog offsets with 400.0 MHz floor
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 500.0f, pcm_compute_effective_freq(PCM_DVFS_PROFILE_BALANCED, 550.0f, 0.0f, 25.0f, 25.0f));
@@ -446,6 +456,17 @@ TEST_CASE("RTC diagnostics seal and validate across warm reset, ESP_RST_POWERON,
     TEST_ASSERT_EQUAL_UINT16(0, diag.adaptive_best_vcore_mv);
     TEST_ASSERT_TRUE(pcm_rtc_diag_validate(&diag, 575.0f, 1150, PCM_DVFS_PROFILE_BALANCED));
 
+    // OC Adaptive safe point up to 775 MHz validates cleanly, while > 775 MHz or out-of-bounds VCore fails
+    diag.adaptive_best_freq_mhz = 750.0f;
+    diag.adaptive_best_vcore_mv = 1160;
+    pcm_rtc_diag_seal(&diag, 625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE);
+    TEST_ASSERT_TRUE(pcm_rtc_diag_validate(&diag, 625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE));
+
+    diag.adaptive_best_freq_mhz = 787.5f;
+    diag.adaptive_best_vcore_mv = 1160;
+    pcm_rtc_diag_seal(&diag, 625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE);
+    TEST_ASSERT_FALSE(pcm_rtc_diag_validate(&diag, 625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE));
+
     // Out-of-bounds adaptive safe point fails validation
     diag.adaptive_best_freq_mhz = 587.5f;
     diag.adaptive_best_vcore_mv = 900;
@@ -784,4 +805,62 @@ TEST_CASE("PMBus hiccup recovery verification, rate limiting, and VRM protection
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 400.0f,
                              pcm_compute_effective_freq(PCM_DVFS_PROFILE_MANUAL, 415.0f, man_dvfs_off, 0.0f, man_wd_off));
     TEST_ASSERT_FALSE(pcm_dvfs_apply_vrm_hiccup_stepdown(PCM_DVFS_PROFILE_MANUAL, 415.0f, &man_dvfs_off, &man_wd_off, NULL));
+}
+
+TEST_CASE("Adaptive Warm-Start fingerprint, validation, and flash wear rate-limiting", "[power_control][dvfs][warm_start]")
+{
+    uint32_t fp_base = pcm_adaptive_warm_start_fingerprint(625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE, true);
+    TEST_ASSERT_EQUAL_UINT32(fp_base, pcm_adaptive_warm_start_fingerprint(625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE, true));
+    TEST_ASSERT_NOT_EQUAL(fp_base, pcm_adaptive_warm_start_fingerprint(600.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE, true));
+    TEST_ASSERT_NOT_EQUAL(fp_base, pcm_adaptive_warm_start_fingerprint(625.0f, 1160, PCM_DVFS_PROFILE_ADAPTIVE, true));
+    TEST_ASSERT_NOT_EQUAL(fp_base, pcm_adaptive_warm_start_fingerprint(625.0f, 1150, PCM_DVFS_PROFILE_PERFORMANCE, true));
+    TEST_ASSERT_NOT_EQUAL(fp_base, pcm_adaptive_warm_start_fingerprint(625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE, false));
+
+    PcmAdaptiveWarmStart ws = {
+        .best_freq_mhz = 700.0f,
+        .best_vcore_mv = 1160,
+        .fingerprint_crc32 = fp_base,
+    };
+    TEST_ASSERT_TRUE(pcm_adaptive_warm_start_is_valid(&ws, 625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE, true));
+
+    // Changing any config field or disabling OC invalidates the Warm-Start
+    TEST_ASSERT_FALSE(pcm_adaptive_warm_start_is_valid(&ws, 600.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE, true));
+    TEST_ASSERT_FALSE(pcm_adaptive_warm_start_is_valid(&ws, 625.0f, 1160, PCM_DVFS_PROFILE_ADAPTIVE, true));
+    TEST_ASSERT_FALSE(pcm_adaptive_warm_start_is_valid(&ws, 625.0f, 1150, PCM_DVFS_PROFILE_BALANCED, true));
+    TEST_ASSERT_FALSE(pcm_adaptive_warm_start_is_valid(&ws, 625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE, false));
+
+    // > 675 MHz with matching OC=false fingerprint still rejected by ceiling guard
+    ws.fingerprint_crc32 = pcm_adaptive_warm_start_fingerprint(625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE, false);
+    TEST_ASSERT_FALSE(pcm_adaptive_warm_start_is_valid(&ws, 625.0f, 1150, PCM_DVFS_PROFILE_ADAPTIVE, false));
+
+    // Rate-limit: requires >= 30 min continuous stability AND >= 60 min cooldown between flash writes
+    int64_t t0 = 10LL * 1000000LL;
+    TEST_ASSERT_FALSE(pcm_adaptive_warm_start_should_persist(
+        700.0f, 1160, 0.0f, 0, t0, 0, t0 + PCM_WARM_START_STABILITY_US - 1LL));
+    TEST_ASSERT_TRUE(pcm_adaptive_warm_start_should_persist(
+        700.0f, 1160, 0.0f, 0, t0, 0, t0 + PCM_WARM_START_STABILITY_US));
+
+    int64_t first_persist = t0 + PCM_WARM_START_STABILITY_US;
+    // Unchanged value never writes
+    TEST_ASSERT_FALSE(pcm_adaptive_warm_start_should_persist(
+        700.0f, 1160, 700.0f, 1160, first_persist, first_persist, first_persist + PCM_WARM_START_COOLDOWN_US));
+    // Changed value blocked before 60 min cooldown elapses even after 30 min dwell
+    TEST_ASSERT_FALSE(pcm_adaptive_warm_start_should_persist(
+        712.5f, 1160, 700.0f, 1160, first_persist, first_persist, first_persist + PCM_WARM_START_COOLDOWN_US - 1LL));
+    // Allowed once both 30 min dwell and 60 min cooldown have elapsed
+    TEST_ASSERT_TRUE(pcm_adaptive_warm_start_should_persist(
+        712.5f, 1160, 700.0f, 1160, first_persist, first_persist, first_persist + PCM_WARM_START_COOLDOWN_US));
+}
+
+TEST_CASE("ULINEAR16 conversion uses nearest-integer rounding to eliminate systematic downward bias", "[power_control][pmbus]")
+{
+    // Exponent -9 => step 2^-9 = 1/512 V (~1.953 mV)
+    // 1.150 * 512 = 588.8 -> rounds to 589 (~1.1504 V) rather than truncating to 588 (~1.1484 V)
+    TEST_ASSERT_EQUAL_UINT16(589U, pcm_float_to_ulinear16(1.150f, -9));
+    TEST_ASSERT_EQUAL_UINT16(586U, pcm_float_to_ulinear16(1.145f, -9)); // 586.24 -> 586
+    TEST_ASSERT_EQUAL_UINT16(591U, pcm_float_to_ulinear16(1.155f, -9)); // 591.36 -> 591
+    TEST_ASSERT_EQUAL_UINT16(614U, pcm_float_to_ulinear16(1.200f, -9)); // 614.40 -> 614
+    TEST_ASSERT_EQUAL_UINT16(0U, pcm_float_to_ulinear16(0.0f, -9));
+    TEST_ASSERT_EQUAL_UINT16(0U, pcm_float_to_ulinear16(-1.0f, -9));
+    TEST_ASSERT_EQUAL_UINT16(0U, pcm_float_to_ulinear16(NAN, -9));
 }

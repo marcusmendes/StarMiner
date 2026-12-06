@@ -40,6 +40,7 @@ typedef struct
     uint16_t vdroop_offset_mv;
     int64_t last_vdroop_check_us;
     uint16_t dvfs_profile;
+    bool overclock_enabled;
     float dvfs_freq_offset_mhz;
     int16_t dvfs_voltage_offset_mv;
     float learned_max_freq_mhz;

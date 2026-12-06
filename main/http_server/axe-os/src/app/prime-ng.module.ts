@@ -13,6 +13,7 @@ import { SliderModule } from 'primeng/slider';
 import { InputTextareaModule } from 'primeng/inputtextarea';
 import { OverlayPanelModule } from 'primeng/overlaypanel';
 import { ProgressBarModule } from 'primeng/progressbar';
+import { DialogModule } from 'primeng/dialog';
 
 const primeNgModules = [
     SidebarModule,
@@ -29,6 +30,7 @@ const primeNgModules = [
     InputTextareaModule,
     OverlayPanelModule,
     ProgressBarModule,
+    DialogModule,
 ];
 
 @NgModule({

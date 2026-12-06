@@ -139,7 +139,8 @@ void dvfs_bandit_init(DvfsBanditState * state,
                       float target_freq_mhz,
                       uint16_t target_vcore_mv,
                       float restored_best_freq_mhz,
-                      uint16_t restored_best_vcore_mv)
+                      uint16_t restored_best_vcore_mv,
+                      bool overclock_enabled)
 {
     if (state == NULL) {
         return;
@@ -147,23 +148,71 @@ void dvfs_bandit_init(DvfsBanditState * state,
 
     memset(state, 0, sizeof(*state));
 
+    state->overclock_enabled = overclock_enabled;
+    float ceiling_mhz = overclock_enabled ? DVFS_BANDIT_FREQ_MAX_MHZ : DVFS_BANDIT_SAFE_FREQ_MAX_MHZ;
+    state->max_freq_idx = dvfs_bandit_freq_to_idx(ceiling_mhz);
+
     float safe_target_freq = isnan(target_freq_mhz) ? DVFS_BANDIT_FREQ_MIN_MHZ : target_freq_mhz;
-    safe_target_freq = fmaxf(PCM_FREQ_MIN_MHZ, fminf(DVFS_BANDIT_FREQ_MAX_MHZ, safe_target_freq));
+    safe_target_freq = fmaxf(PCM_FREQ_MIN_MHZ, fminf(ceiling_mhz, safe_target_freq));
     state->baseline_freq_mhz = safe_target_freq;
     state->baseline_vcore_mv = pcm_clamp_vcore_mv((int32_t) target_vcore_mv);
 
     if (!isnan(restored_best_freq_mhz) && restored_best_freq_mhz >= PCM_FREQ_MIN_MHZ &&
         restored_best_vcore_mv >= PCM_VCORE_MIN_MV && restored_best_vcore_mv <= PCM_VCORE_MAX_MV) {
-        state->cur_freq_idx = dvfs_bandit_freq_to_idx(restored_best_freq_mhz);
+        uint8_t restored_f_idx = dvfs_bandit_freq_to_idx(restored_best_freq_mhz);
+        if (restored_f_idx > state->max_freq_idx) {
+            restored_f_idx = state->max_freq_idx;
+        }
+        state->cur_freq_idx = restored_f_idx;
         state->cur_vcore_idx = dvfs_bandit_vcore_to_idx(restored_best_vcore_mv);
         state->best_safe_freq_mhz = dvfs_bandit_idx_to_freq(state->cur_freq_idx);
         state->best_safe_vcore_mv = dvfs_bandit_idx_to_vcore(state->cur_vcore_idx);
     } else {
-        state->cur_freq_idx = dvfs_bandit_freq_to_idx(state->baseline_freq_mhz);
+        float start_freq = fminf(state->baseline_freq_mhz, DVFS_BANDIT_SAFE_FREQ_MAX_MHZ);
+        uint8_t start_idx = dvfs_bandit_freq_to_idx(start_freq);
+        if (start_idx > state->max_freq_idx) {
+            start_idx = state->max_freq_idx;
+        }
+        state->cur_freq_idx = start_idx;
         state->cur_vcore_idx = dvfs_bandit_vcore_to_idx(state->baseline_vcore_mv);
         state->best_safe_freq_mhz = 0.0f;
         state->best_safe_vcore_mv = 0;
     }
+}
+
+void dvfs_bandit_set_max_freq(DvfsBanditState * state, float max_freq_mhz)
+{
+    if (state == NULL) {
+        return;
+    }
+
+    float clamped = isnan(max_freq_mhz) ? DVFS_BANDIT_SAFE_FREQ_MAX_MHZ
+                                        : fmaxf(DVFS_BANDIT_FREQ_MIN_MHZ, fminf(DVFS_BANDIT_FREQ_MAX_MHZ, max_freq_mhz));
+    uint8_t new_max_idx = dvfs_bandit_freq_to_idx(clamped);
+    state->max_freq_idx = new_max_idx;
+    state->overclock_enabled = (new_max_idx > dvfs_bandit_freq_to_idx(DVFS_BANDIT_SAFE_FREQ_MAX_MHZ));
+
+    float new_max_mhz = dvfs_bandit_idx_to_freq(new_max_idx);
+    if (state->cur_freq_idx > new_max_idx) {
+        state->cur_freq_idx = new_max_idx;
+        state->dwell_steps = 0;
+    }
+    if (state->best_safe_freq_mhz > new_max_mhz) {
+        state->best_safe_freq_mhz = new_max_mhz;
+        uint8_t best_v_idx = state->cur_vcore_idx;
+        if (state->best_safe_vcore_mv >= PCM_VCORE_MIN_MV) {
+            best_v_idx = dvfs_bandit_vcore_to_idx(state->best_safe_vcore_mv);
+        }
+        state->best_safe_heff_ghs = state->cells[new_max_idx][best_v_idx].avg_heff_ghs;
+    }
+}
+
+void dvfs_bandit_set_overclock(DvfsBanditState * state, bool overclock_enabled)
+{
+    if (state == NULL) {
+        return;
+    }
+    dvfs_bandit_set_max_freq(state, overclock_enabled ? DVFS_BANDIT_FREQ_MAX_MHZ : DVFS_BANDIT_SAFE_FREQ_MAX_MHZ);
 }
 
 void dvfs_bandit_apply_decay(DvfsBanditState * state, float gamma)
@@ -203,6 +252,14 @@ void dvfs_bandit_step(DvfsBanditState * state,
 {
     if (state == NULL) {
         return;
+    }
+
+    uint8_t max_f_idx = state->max_freq_idx;
+    if (max_f_idx >= DVFS_BANDIT_FREQ_STEPS) {
+        max_f_idx = DVFS_BANDIT_FREQ_STEPS - 1;
+    }
+    if (state->cur_freq_idx > max_f_idx) {
+        state->cur_freq_idx = max_f_idx;
     }
 
     float cur_freq = dvfs_bandit_idx_to_freq(state->cur_freq_idx);
@@ -282,7 +339,7 @@ void dvfs_bandit_step(DvfsBanditState * state,
         state->recovery_cooldown_steps--;
     } else if (state->dwell_steps >= DVFS_BANDIT_MIN_DWELL_STEPS) {
         float total_weight = 0.0f;
-        for (int f = 0; f < DVFS_BANDIT_FREQ_STEPS; f++) {
+        for (int f = 0; f <= (int) max_f_idx; f++) {
             for (int v = 0; v < DVFS_BANDIT_VCORE_STEPS; v++) {
                 total_weight += state->cells[f][v].weight_n;
             }
@@ -325,7 +382,7 @@ void dvfs_bandit_step(DvfsBanditState * state,
 
                 int32_t nf = (int32_t) state->cur_freq_idx + df;
                 int32_t nv = (int32_t) state->cur_vcore_idx + dv;
-                if (nf < 0 || nf >= DVFS_BANDIT_FREQ_STEPS || nv < 0 || nv >= DVFS_BANDIT_VCORE_STEPS) {
+                if (nf < 0 || nf > (int32_t) max_f_idx || nv < 0 || nv >= DVFS_BANDIT_VCORE_STEPS) {
                     continue;
                 }
 
@@ -407,8 +464,15 @@ void dvfs_bandit_record_fault_and_rollback(DvfsBanditState * state,
                                      (is_hard_watchdog ? (DVFS_BANDIT_BLACKLIST_STEPS * 2U) : DVFS_BANDIT_BLACKLIST_STEPS);
 
     bool has_distinct_safe_point = false;
+    uint8_t max_f_idx = state->max_freq_idx;
+    if (max_f_idx >= DVFS_BANDIT_FREQ_STEPS) {
+        max_f_idx = DVFS_BANDIT_FREQ_STEPS - 1;
+    }
     if (state->best_safe_vcore_mv >= PCM_VCORE_MIN_MV && state->best_safe_freq_mhz >= PCM_FREQ_MIN_MHZ) {
         uint8_t safe_f = dvfs_bandit_freq_to_idx(state->best_safe_freq_mhz);
+        if (safe_f > max_f_idx) {
+            safe_f = max_f_idx;
+        }
         uint8_t safe_v = dvfs_bandit_vcore_to_idx(state->best_safe_vcore_mv);
         if (safe_f != state->cur_freq_idx || safe_v != state->cur_vcore_idx) {
             state->cur_freq_idx = safe_f;

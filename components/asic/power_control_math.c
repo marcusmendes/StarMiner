@@ -16,7 +16,7 @@ uint16_t pcm_clamp_vcore_mv(int32_t voltage_mv)
     return (uint16_t) voltage_mv;
 }
 
-bool pcm_get_dvfs_freq_bounds(uint16_t profile, float * min_freq, float * max_freq)
+bool pcm_get_dvfs_freq_bounds_ex(uint16_t profile, bool overclock_enabled, float * min_freq, float * max_freq)
 {
     if (min_freq == NULL || max_freq == NULL) {
         return false;
@@ -37,19 +37,27 @@ bool pcm_get_dvfs_freq_bounds(uint16_t profile, float * min_freq, float * max_fr
             return true;
         case PCM_DVFS_PROFILE_ADAPTIVE:
             *min_freq = PCM_DVFS_ADAPTIVE_MIN_FREQ_MHZ;
-            *max_freq = PCM_DVFS_ADAPTIVE_MAX_FREQ_MHZ;
+            *max_freq = overclock_enabled ? PCM_DVFS_ADAPTIVE_OC_MAX_FREQ_MHZ : PCM_DVFS_ADAPTIVE_MAX_FREQ_MHZ;
             return true;
         default:
             return false;
     }
 }
 
-float pcm_compute_dvfs_base_freq(uint16_t profile, float target_frequency_mhz, float dvfs_freq_offset_mhz)
+bool pcm_get_dvfs_freq_bounds(uint16_t profile, float * min_freq, float * max_freq)
+{
+    return pcm_get_dvfs_freq_bounds_ex(profile, false, min_freq, max_freq);
+}
+
+float pcm_compute_dvfs_base_freq_ex(uint16_t profile,
+                                    bool overclock_enabled,
+                                    float target_frequency_mhz,
+                                    float dvfs_freq_offset_mhz)
 {
     float min_freq = PCM_FREQ_MIN_MHZ;
     float max_freq = PCM_DVFS_PERFORMANCE_MAX_FREQ_MHZ;
 
-    if (!pcm_get_dvfs_freq_bounds(profile, &min_freq, &max_freq)) {
+    if (!pcm_get_dvfs_freq_bounds_ex(profile, overclock_enabled, &min_freq, &max_freq)) {
         return target_frequency_mhz;
     }
 
@@ -63,15 +71,30 @@ float pcm_compute_dvfs_base_freq(uint16_t profile, float target_frequency_mhz, f
     return raw_freq;
 }
 
+float pcm_compute_dvfs_base_freq(uint16_t profile, float target_frequency_mhz, float dvfs_freq_offset_mhz)
+{
+    return pcm_compute_dvfs_base_freq_ex(profile, false, target_frequency_mhz, dvfs_freq_offset_mhz);
+}
+
+float pcm_compute_effective_freq_ex(uint16_t profile,
+                                    bool overclock_enabled,
+                                    float target_frequency_mhz,
+                                    float dvfs_freq_offset_mhz,
+                                    float thermal_offset_mhz,
+                                    float watchdog_freq_offset_mhz)
+{
+    float base_target_freq = pcm_compute_dvfs_base_freq_ex(profile, overclock_enabled, target_frequency_mhz, dvfs_freq_offset_mhz);
+    float total_offset = thermal_offset_mhz + watchdog_freq_offset_mhz;
+    return fmaxf(PCM_FREQ_MIN_MHZ, base_target_freq - total_offset);
+}
+
 float pcm_compute_effective_freq(uint16_t profile,
                                  float target_frequency_mhz,
                                  float dvfs_freq_offset_mhz,
                                  float thermal_offset_mhz,
                                  float watchdog_freq_offset_mhz)
 {
-    float base_target_freq = pcm_compute_dvfs_base_freq(profile, target_frequency_mhz, dvfs_freq_offset_mhz);
-    float total_offset = thermal_offset_mhz + watchdog_freq_offset_mhz;
-    return fmaxf(PCM_FREQ_MIN_MHZ, base_target_freq - total_offset);
+    return pcm_compute_effective_freq_ex(profile, false, target_frequency_mhz, dvfs_freq_offset_mhz, thermal_offset_mhz, watchdog_freq_offset_mhz);
 }
 
 static void lock_learned_max_freq(float * learned_max_freq_mhz, float candidate_mhz)
@@ -467,7 +490,7 @@ bool pcm_rtc_diag_validate(const PcmRtcDiagnostics * diag,
     if (isnan(diag->adaptive_best_freq_mhz) || diag->adaptive_best_freq_mhz < 0.0f ||
         (diag->adaptive_best_freq_mhz > 0.0f &&
          (diag->adaptive_best_freq_mhz < PCM_FREQ_MIN_MHZ ||
-          diag->adaptive_best_freq_mhz > PCM_DVFS_ADAPTIVE_MAX_FREQ_MHZ))) {
+          diag->adaptive_best_freq_mhz > PCM_DVFS_ADAPTIVE_OC_MAX_FREQ_MHZ))) {
         return false;
     }
     if (diag->adaptive_best_vcore_mv != 0 &&
@@ -497,6 +520,89 @@ bool pcm_rtc_diag_restore_or_reset(PcmRtcDiagnostics * diag,
     memset(diag, 0, sizeof(*diag));
     pcm_rtc_diag_seal(diag, target_frequency_mhz, target_voltage_mv, dvfs_profile);
     return false;
+}
+
+uint32_t pcm_adaptive_warm_start_fingerprint(float target_frequency_mhz,
+                                             uint16_t target_voltage_mv,
+                                             uint16_t dvfs_profile,
+                                             bool overclock_enabled)
+{
+    struct {
+        int32_t target_freq_khz;
+        uint16_t target_voltage_mv;
+        uint16_t dvfs_profile;
+        uint8_t overclock_enabled;
+    } input;
+    memset(&input, 0, sizeof(input));
+    input.target_freq_khz = isnan(target_frequency_mhz) ? 0 : (int32_t) lroundf(target_frequency_mhz * 1000.0f);
+    input.target_voltage_mv = target_voltage_mv;
+    input.dvfs_profile = dvfs_profile;
+    input.overclock_enabled = overclock_enabled ? 1U : 0U;
+    return pcm_crc32_bytes((const uint8_t *) &input, sizeof(input));
+}
+
+bool pcm_adaptive_warm_start_is_valid(const PcmAdaptiveWarmStart * warm_start,
+                                      float target_frequency_mhz,
+                                      uint16_t target_voltage_mv,
+                                      uint16_t dvfs_profile,
+                                      bool overclock_enabled)
+{
+    if (warm_start == NULL || dvfs_profile != PCM_DVFS_PROFILE_ADAPTIVE) {
+        return false;
+    }
+    if (isnan(warm_start->best_freq_mhz)) {
+        return false;
+    }
+    float max_freq = overclock_enabled ? PCM_DVFS_ADAPTIVE_OC_MAX_FREQ_MHZ : PCM_DVFS_ADAPTIVE_MAX_FREQ_MHZ;
+    if (warm_start->best_freq_mhz < PCM_DVFS_ADAPTIVE_MIN_FREQ_MHZ ||
+        warm_start->best_freq_mhz > max_freq) {
+        return false;
+    }
+    if (warm_start->best_vcore_mv < PCM_DVFS_ADAPTIVE_MIN_VCORE_MV ||
+        warm_start->best_vcore_mv > PCM_DVFS_ADAPTIVE_MAX_VCORE_MV) {
+        return false;
+    }
+    uint32_t expected_fp = pcm_adaptive_warm_start_fingerprint(target_frequency_mhz,
+                                                               target_voltage_mv,
+                                                               dvfs_profile,
+                                                               overclock_enabled);
+    return warm_start->fingerprint_crc32 == expected_fp;
+}
+
+bool pcm_adaptive_warm_start_should_persist(float candidate_freq_mhz,
+                                            uint16_t candidate_vcore_mv,
+                                            float persisted_freq_mhz,
+                                            uint16_t persisted_vcore_mv,
+                                            int64_t stable_since_us,
+                                            int64_t last_persist_us,
+                                            int64_t now_us)
+{
+    if (isnan(candidate_freq_mhz) ||
+        candidate_freq_mhz < PCM_DVFS_ADAPTIVE_MIN_FREQ_MHZ ||
+        candidate_freq_mhz > PCM_DVFS_ADAPTIVE_OC_MAX_FREQ_MHZ ||
+        candidate_vcore_mv < PCM_DVFS_ADAPTIVE_MIN_VCORE_MV ||
+        candidate_vcore_mv > PCM_DVFS_ADAPTIVE_MAX_VCORE_MV) {
+        return false;
+    }
+
+    bool changed = (candidate_vcore_mv != persisted_vcore_mv) ||
+                   isnan(persisted_freq_mhz) ||
+                   (fabsf(candidate_freq_mhz - persisted_freq_mhz) > 0.001f);
+    if (!changed) {
+        return false;
+    }
+
+    if (stable_since_us <= 0 || now_us < stable_since_us ||
+        (now_us - stable_since_us) < PCM_WARM_START_STABILITY_US) {
+        return false;
+    }
+
+    if (last_persist_us > 0 &&
+        (now_us < last_persist_us || (now_us - last_persist_us) < PCM_WARM_START_COOLDOWN_US)) {
+        return false;
+    }
+
+    return true;
 }
 
 void pcm_domain_cusum_reset(PcmDomainCusumState * state)
@@ -835,4 +941,20 @@ void pcm_pmbus_format_fault_message(uint16_t status_word,
              repeated ? "Repeated " : "",
              (unsigned int)status_word,
              flags);
+}
+
+uint16_t pcm_float_to_ulinear16(float value, int exponent)
+{
+    if (isnan(value) || value <= 0.0f) {
+        return 0;
+    }
+
+    long rounded = lroundf(value / ldexpf(1.0f, exponent));
+    if (rounded <= 0L) {
+        return 0;
+    }
+    if (rounded > (long) UINT16_MAX) {
+        return UINT16_MAX;
+    }
+    return (uint16_t) rounded;
 }

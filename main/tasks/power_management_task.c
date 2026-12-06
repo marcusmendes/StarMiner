@@ -77,6 +77,28 @@ static const char * TAG = "power_management";
 static RTC_NOINIT_ATTR PcmRtcDiagnostics s_rtc_diag;
 static DvfsBanditState * s_bandit_state = NULL;
 
+static int64_t s_warm_start_stable_since_us = 0;
+static float s_warm_start_stable_freq_mhz = 0.0f;
+static uint16_t s_warm_start_stable_vcore_mv = 0;
+static int64_t s_warm_start_last_persist_us = 0;
+static float s_warm_start_persisted_freq_mhz = 0.0f;
+static uint16_t s_warm_start_persisted_vcore_mv = 0;
+
+static void reset_warm_start_stability_timer(void)
+{
+    s_warm_start_stable_since_us = 0;
+    s_warm_start_stable_freq_mhz = 0.0f;
+    s_warm_start_stable_vcore_mv = 0;
+}
+
+static void invalidate_adaptive_warm_start(void)
+{
+    reset_warm_start_stability_timer();
+    s_warm_start_persisted_freq_mhz = 0.0f;
+    s_warm_start_persisted_vcore_mv = 0;
+    nvs_config_clear_dvfs_warm_start();
+}
+
 static DvfsBanditState * ensure_bandit_state_allocated(void)
 {
     if (s_bandit_state != NULL) {
@@ -139,9 +161,10 @@ static bool are_asic_temps_below(float chip1, float chip2, float limit)
 
 static float get_dvfs_base_target_freq(const PowerManagementModule * power_management)
 {
-    return pcm_compute_dvfs_base_freq(power_management->dvfs_profile,
-                                      power_management->target_frequency,
-                                      power_management->dvfs_freq_offset_mhz);
+    return pcm_compute_dvfs_base_freq_ex(power_management->dvfs_profile,
+                                         power_management->overclock_enabled,
+                                         power_management->target_frequency,
+                                         power_management->dvfs_freq_offset_mhz);
 }
 
 static uint16_t get_dvfs_base_target_voltage_mv(const PowerManagementModule * power_management)
@@ -170,11 +193,12 @@ static uint16_t get_effective_voltage_mv(const PowerManagementModule * power_man
 
 static float get_effective_frequency_mhz(const PowerManagementModule * power_management)
 {
-    return pcm_compute_effective_freq(power_management->dvfs_profile,
-                                      power_management->target_frequency,
-                                      power_management->dvfs_freq_offset_mhz,
-                                      power_management->thermal_offset_mhz,
-                                      power_management->watchdog_freq_offset_mhz);
+    return pcm_compute_effective_freq_ex(power_management->dvfs_profile,
+                                         power_management->overclock_enabled,
+                                         power_management->target_frequency,
+                                         power_management->dvfs_freq_offset_mhz,
+                                         power_management->thermal_offset_mhz,
+                                         power_management->watchdog_freq_offset_mhz);
 }
 
 static void reset_dvfs_state(PowerManagementModule * power_management, int64_t now_us)
@@ -186,12 +210,14 @@ static void reset_dvfs_state(PowerManagementModule * power_management, int64_t n
     power_management->adaptive_best_freq_mhz = 0.0f;
     power_management->adaptive_best_vcore_mv = 0;
     power_management->last_dvfs_step_us = now_us;
+    reset_warm_start_stability_timer();
     if (s_bandit_state != NULL) {
         dvfs_bandit_init(s_bandit_state,
                          power_management->target_frequency,
                          power_management->target_voltage,
                          0.0f,
-                         0);
+                         0,
+                         power_management->overclock_enabled);
     }
 }
 
@@ -319,12 +345,19 @@ static void handle_asic_watchdog(GlobalState * GLOBAL_STATE)
     if (power_management->watchdog_consecutive_failures >= 4) {
         power_management->watchdog_resets++;
         power_management->last_watchdog_reason = PCM_WATCHDOG_REASON_LEVEL3_REBOOT;
+        invalidate_adaptive_warm_start();
         sync_rtc_diagnostics(power_management);
         ESP_LOGE(TAG, "ASIC Watchdog Level 3 (%u consecutive failures in <10 min) - restarting system",
                  power_management->watchdog_consecutive_failures);
         vTaskDelay(pdMS_TO_TICKS(100));
         esp_restart();
         return;
+    }
+
+    if (power_management->watchdog_consecutive_failures >= 2) {
+        invalidate_adaptive_warm_start();
+    } else {
+        reset_warm_start_stability_timer();
     }
 
     if (power_management->dvfs_profile == DVFS_PROFILE_ADAPTIVE) {
@@ -410,8 +443,12 @@ void POWER_MANAGEMENT_init_frequency(void * pvParameters)
     if (dvfs_profile > DVFS_PROFILE_ADAPTIVE) {
         dvfs_profile = DVFS_PROFILE_MANUAL;
     }
+    bool overclock_enabled = GLOBAL_STATE->SELF_TEST_MODULE.is_active
+                                 ? false
+                                 : nvs_config_get_bool(NVS_CONFIG_OVERCLOCK_ENABLED);
     power_management->target_frequency = nvs_freq;
     power_management->dvfs_profile = dvfs_profile;
+    power_management->overclock_enabled = overclock_enabled;
 
     float frequency = get_effective_frequency_mhz(power_management);
 
@@ -715,6 +752,7 @@ static void handle_pre_watchdog(GlobalState * GLOBAL_STATE)
             power_management->pre_watchdog_recoveries++;
             power_management->last_pre_watchdog_action_us = now_us;
             power_management->last_dvfs_step_us = now_us;
+            reset_warm_start_stability_timer();
 
             float effective_freq = get_effective_frequency_mhz(power_management);
             uint16_t effective_vcore = get_effective_voltage_mv(power_management);
@@ -1001,6 +1039,7 @@ static void handle_vrm_hiccup_protection(GlobalState * GLOBAL_STATE)
     }
 
     power_management->last_dvfs_step_us = esp_timer_get_time();
+    reset_warm_start_stability_timer();
     apply_effective_power_and_freq(GLOBAL_STATE);
     sync_rtc_diagnostics(power_management);
 
@@ -1011,6 +1050,64 @@ static void handle_vrm_hiccup_protection(GlobalState * GLOBAL_STATE)
              (unsigned int) power_management->last_vrm_hiccup_status,
              effective_freq,
              power_management->learned_max_freq_mhz);
+}
+
+static void update_adaptive_warm_start_persistence(GlobalState * GLOBAL_STATE, int64_t now_us)
+{
+    PowerManagementModule * power_management = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
+    SystemModule * sys_module = &GLOBAL_STATE->SYSTEM_MODULE;
+
+    if (GLOBAL_STATE->SELF_TEST_MODULE.is_active ||
+        power_management->dvfs_profile != DVFS_PROFILE_ADAPTIVE ||
+        !GLOBAL_STATE->ASIC_initalized ||
+        sys_module->overheat_mode ||
+        power_management->throttle_active ||
+        sys_module->hardware_fault ||
+        sys_module->mining_paused ||
+        sys_module->pools_unavailable) {
+        reset_warm_start_stability_timer();
+        return;
+    }
+
+    float best_freq = power_management->adaptive_best_freq_mhz;
+    uint16_t best_vcore = power_management->adaptive_best_vcore_mv;
+    if (isnan(best_freq) || best_freq < PCM_DVFS_ADAPTIVE_MIN_FREQ_MHZ ||
+        best_vcore < PCM_DVFS_ADAPTIVE_MIN_VCORE_MV || best_vcore > PCM_DVFS_ADAPTIVE_MAX_VCORE_MV) {
+        reset_warm_start_stability_timer();
+        return;
+    }
+
+    if (!isnan(sys_module->error_percentage) && sys_module->error_percentage > 0.8f) {
+        reset_warm_start_stability_timer();
+        return;
+    }
+
+    if (s_warm_start_stable_since_us <= 0 ||
+        best_vcore != s_warm_start_stable_vcore_mv ||
+        fabsf(best_freq - s_warm_start_stable_freq_mhz) > 0.001f) {
+        s_warm_start_stable_since_us = now_us;
+        s_warm_start_stable_freq_mhz = best_freq;
+        s_warm_start_stable_vcore_mv = best_vcore;
+    }
+
+    if (pcm_adaptive_warm_start_should_persist(best_freq,
+                                               best_vcore,
+                                               s_warm_start_persisted_freq_mhz,
+                                               s_warm_start_persisted_vcore_mv,
+                                               s_warm_start_stable_since_us,
+                                               s_warm_start_last_persist_us,
+                                               now_us)) {
+        uint32_t fp = pcm_adaptive_warm_start_fingerprint(power_management->target_frequency,
+                                                            power_management->target_voltage,
+                                                            power_management->dvfs_profile,
+                                                            power_management->overclock_enabled);
+        nvs_config_set_dvfs_warm_start(best_freq, best_vcore, fp);
+        s_warm_start_persisted_freq_mhz = best_freq;
+        s_warm_start_persisted_vcore_mv = best_vcore;
+        s_warm_start_last_persist_us = now_us;
+        ESP_LOGI(TAG, "Persisted Adaptive Warm-Start to NVS: %.1f MHz / %u mV (fp=0x%08lX)",
+                 best_freq, best_vcore, (unsigned long) fp);
+    }
 }
 
 void POWER_MANAGEMENT_task(void * pvParameters)
@@ -1026,6 +1123,16 @@ void POWER_MANAGEMENT_task(void * pvParameters)
     power_management->target_voltage = GLOBAL_STATE->SELF_TEST_MODULE.is_active
                                            ? GLOBAL_STATE->DEVICE_CONFIG.family.asic.default_voltage_mv
                                            : nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
+    uint16_t init_dvfs_profile = GLOBAL_STATE->SELF_TEST_MODULE.is_active
+                                     ? DVFS_PROFILE_MANUAL
+                                     : nvs_config_get_u16(NVS_CONFIG_DVFS_PROFILE);
+    if (init_dvfs_profile > DVFS_PROFILE_ADAPTIVE) {
+        init_dvfs_profile = DVFS_PROFILE_MANUAL;
+    }
+    power_management->dvfs_profile = init_dvfs_profile;
+    power_management->overclock_enabled = GLOBAL_STATE->SELF_TEST_MODULE.is_active
+                                              ? false
+                                              : nvs_config_get_bool(NVS_CONFIG_OVERCLOCK_ENABLED);
     power_management->actual_voltage_mv = 0;
     power_management->fan_stall = false;
     power_management->pre_watchdog_asic = 0;
@@ -1041,9 +1148,25 @@ void POWER_MANAGEMENT_task(void * pvParameters)
     reset_vdroop_state(power_management);
     reset_dvfs_state(power_management, esp_timer_get_time());
 
-    POWER_MANAGEMENT_init_frequency(GLOBAL_STATE);
-
     bool is_poweron = (esp_reset_reason() == ESP_RST_POWERON);
+    PcmAdaptiveWarmStart nvs_ws = {0};
+    bool has_valid_nvs_ws = false;
+    if (!GLOBAL_STATE->SELF_TEST_MODULE.is_active &&
+        nvs_config_get_dvfs_warm_start(&nvs_ws.best_freq_mhz, &nvs_ws.best_vcore_mv, &nvs_ws.fingerprint_crc32)) {
+        has_valid_nvs_ws = pcm_adaptive_warm_start_is_valid(&nvs_ws,
+                                                            power_management->target_frequency,
+                                                            power_management->target_voltage,
+                                                            power_management->dvfs_profile,
+                                                            power_management->overclock_enabled);
+        if (has_valid_nvs_ws) {
+            s_warm_start_persisted_freq_mhz = nvs_ws.best_freq_mhz;
+            s_warm_start_persisted_vcore_mv = nvs_ws.best_vcore_mv;
+        } else {
+            ESP_LOGI(TAG, "Clearing stale NVS Adaptive Warm-Start (fingerprint/bounds mismatch)");
+            invalidate_adaptive_warm_start();
+        }
+    }
+
     if (pcm_rtc_diag_restore_or_reset(&s_rtc_diag,
                                       is_poweron,
                                       power_management->target_frequency,
@@ -1075,6 +1198,14 @@ void POWER_MANAGEMENT_task(void * pvParameters)
         power_management->learned_min_vcore_mv = 0;
         power_management->adaptive_best_freq_mhz = 0.0f;
         power_management->adaptive_best_vcore_mv = 0;
+        if (has_valid_nvs_ws) {
+            power_management->adaptive_best_freq_mhz = nvs_ws.best_freq_mhz;
+            power_management->adaptive_best_vcore_mv = nvs_ws.best_vcore_mv;
+            ESP_LOGI(TAG, "Restored Adaptive Warm-Start from NVS on cold boot: %.1f MHz / %u mV",
+                     power_management->adaptive_best_freq_mhz,
+                     power_management->adaptive_best_vcore_mv);
+            sync_rtc_diagnostics(power_management);
+        }
     }
 
     DvfsBanditState * bandit = ensure_bandit_state_allocated();
@@ -1083,16 +1214,22 @@ void POWER_MANAGEMENT_task(void * pvParameters)
                          power_management->target_frequency,
                          power_management->target_voltage,
                          power_management->adaptive_best_freq_mhz,
-                         power_management->adaptive_best_vcore_mv);
+                         power_management->adaptive_best_vcore_mv,
+                         power_management->overclock_enabled);
         if (power_management->dvfs_profile == DVFS_PROFILE_ADAPTIVE) {
             power_management->dvfs_freq_offset_mhz = dvfs_bandit_idx_to_freq(bandit->cur_freq_idx) - power_management->target_frequency;
             power_management->dvfs_voltage_offset_mv = (int16_t) ((int32_t) dvfs_bandit_idx_to_vcore(bandit->cur_vcore_idx) - (int32_t) power_management->target_voltage);
+            power_management->adaptive_best_freq_mhz = bandit->best_safe_freq_mhz;
+            power_management->adaptive_best_vcore_mv = bandit->best_safe_vcore_mv;
         }
     }
+
+    POWER_MANAGEMENT_init_frequency(GLOBAL_STATE);
 
     float last_nvs_asic_frequency = power_management->target_frequency;
     uint16_t last_nvs_asic_voltage = power_management->target_voltage;
     uint16_t last_nvs_dvfs_profile = power_management->dvfs_profile;
+    bool last_nvs_overclock_enabled = power_management->overclock_enabled;
     bool prev_asic_initialized = GLOBAL_STATE->ASIC_initalized;
 
     vTaskDelay(500 / portTICK_PERIOD_MS);
@@ -1130,14 +1267,19 @@ void POWER_MANAGEMENT_task(void * pvParameters)
         if (raw_dvfs_profile > DVFS_PROFILE_ADAPTIVE) {
             raw_dvfs_profile = DVFS_PROFILE_MANUAL;
         }
+        bool raw_overclock_enabled = GLOBAL_STATE->SELF_TEST_MODULE.is_active
+                                         ? false
+                                         : nvs_config_get_bool(NVS_CONFIG_OVERCLOCK_ENABLED);
         power_management->target_voltage = raw_target_voltage;
         power_management->target_frequency = raw_target_frequency;
         power_management->dvfs_profile = raw_dvfs_profile;
+        power_management->overclock_enabled = raw_overclock_enabled;
 
         int64_t now_us = esp_timer_get_time();
         bool freq_changed = fabsf(raw_target_frequency - last_nvs_asic_frequency) > 0.001f;
         bool volt_changed = raw_target_voltage != last_nvs_asic_voltage;
         bool profile_changed = raw_dvfs_profile != last_nvs_dvfs_profile;
+        bool oc_changed = raw_overclock_enabled != last_nvs_overclock_enabled;
 
         if (freq_changed) {
             ESP_LOGI(TAG, "New ASIC target frequency requested: %g MHz (previous NVS: %g MHz)",
@@ -1154,10 +1296,28 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             ESP_LOGI(TAG, "DVFS profile changed: %u -> %u", last_nvs_dvfs_profile, raw_dvfs_profile);
             last_nvs_dvfs_profile = raw_dvfs_profile;
         }
+        if (oc_changed) {
+            ESP_LOGI(TAG, "Overclock mode changed: %d -> %d",
+                     last_nvs_overclock_enabled ? 1 : 0, raw_overclock_enabled ? 1 : 0);
+            last_nvs_overclock_enabled = raw_overclock_enabled;
+        }
         if (freq_changed || volt_changed || profile_changed) {
             power_management->pre_watchdog_trigger = false;
             power_management->last_pre_watchdog_action_us = 0;
             reset_dvfs_state(power_management, now_us);
+            invalidate_adaptive_warm_start();
+            sync_rtc_diagnostics(power_management);
+        } else if (oc_changed) {
+            invalidate_adaptive_warm_start();
+            if (power_management->dvfs_profile == DVFS_PROFILE_ADAPTIVE) {
+                DvfsBanditState * active_bandit = ensure_bandit_state_allocated();
+                if (active_bandit != NULL) {
+                    dvfs_bandit_set_overclock(active_bandit, raw_overclock_enabled);
+                    power_management->dvfs_freq_offset_mhz = dvfs_bandit_idx_to_freq(active_bandit->cur_freq_idx) - power_management->target_frequency;
+                    power_management->adaptive_best_freq_mhz = active_bandit->best_safe_freq_mhz;
+                    power_management->adaptive_best_vcore_mv = active_bandit->best_safe_vcore_mv;
+                }
+            }
             sync_rtc_diagnostics(power_management);
         }
         clamp_thermal_offsets_to_headroom(power_management);
@@ -1192,6 +1352,7 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             handle_vdroop_compensation(GLOBAL_STATE);
             handle_pre_watchdog(GLOBAL_STATE);
             apply_effective_power_and_freq(GLOBAL_STATE);
+            update_adaptive_warm_start_persistence(GLOBAL_STATE, now_us);
         } else {
             power_management->pre_watchdog_trigger = false;
             reset_dvfs_state(power_management, esp_timer_get_time());

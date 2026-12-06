@@ -129,6 +129,7 @@ static Settings settings[NVS_CONFIG_COUNT] = {
     [NVS_CONFIG_SELF_TEST_TEMP_WARMUP]                 = {.nvs_key_name = "selftest_warm",   .type = TYPE_U16,   .default_value = {.u16 = 55}},
     [NVS_CONFIG_SELF_TEST_TEMP_MAX]                    = {.nvs_key_name = "selftest_max",    .type = TYPE_U16,   .default_value = {.u16 = 70}},
     [NVS_CONFIG_DVFS_PROFILE]                          = {.nvs_key_name = "dvfsprofile",     .type = TYPE_U16,   .default_value = {.u16 = 0},                             .rest_name = "dvfsProfile",                        .min = 0,  .max = 4},
+    [NVS_CONFIG_DVFS_WARM_START]                       = {.nvs_key_name = "dvfswarm",        .type = TYPE_STR,   .default_value = {.str = ""}},
 };
 
 Settings *nvs_config_get_settings(NvsConfigKey key)
@@ -613,4 +614,43 @@ void nvs_config_set_bool(NvsConfigKey key, bool value)
 
     ConfigUpdate update = { .key = key, .type = TYPE_BOOL, .value.b = value };
     xQueueSend(nvs_save_queue, &update, portMAX_DELAY);
+}
+
+bool nvs_config_get_dvfs_warm_start(float * out_freq_mhz, uint16_t * out_vcore_mv, uint32_t * out_fingerprint_crc32)
+{
+    if (!out_freq_mhz || !out_vcore_mv || !out_fingerprint_crc32) {
+        return false;
+    }
+    char * raw = nvs_config_get_string(NVS_CONFIG_DVFS_WARM_START);
+    if (!raw || raw[0] == '\0') {
+        free(raw);
+        return false;
+    }
+
+    float freq = 0.0f;
+    uint16_t vcore = 0;
+    unsigned long fp = 0;
+    bool parsed = (sscanf(raw, "%f,%hu,%lx", &freq, &vcore, &fp) == 3);
+    free(raw);
+
+    if (!parsed) {
+        return false;
+    }
+
+    *out_freq_mhz = freq;
+    *out_vcore_mv = vcore;
+    *out_fingerprint_crc32 = (uint32_t) fp;
+    return true;
+}
+
+void nvs_config_set_dvfs_warm_start(float freq_mhz, uint16_t vcore_mv, uint32_t fingerprint_crc32)
+{
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%.1f,%u,%08lX", freq_mhz, (unsigned int) vcore_mv, (unsigned long) fingerprint_crc32);
+    nvs_config_set_string(NVS_CONFIG_DVFS_WARM_START, buf);
+}
+
+void nvs_config_clear_dvfs_warm_start(void)
+{
+    nvs_config_set_string(NVS_CONFIG_DVFS_WARM_START, "");
 }

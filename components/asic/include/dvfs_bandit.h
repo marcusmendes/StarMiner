@@ -9,12 +9,13 @@
 extern "C" {
 #endif
 
-#define DVFS_BANDIT_FREQ_STEPS              15
+#define DVFS_BANDIT_FREQ_STEPS              23
 #define DVFS_BANDIT_VCORE_STEPS             21
 #define DVFS_BANDIT_GRID_CELLS              (DVFS_BANDIT_FREQ_STEPS * DVFS_BANDIT_VCORE_STEPS)
 
 #define DVFS_BANDIT_FREQ_MIN_MHZ            500.0f
-#define DVFS_BANDIT_FREQ_MAX_MHZ            675.0f
+#define DVFS_BANDIT_SAFE_FREQ_MAX_MHZ       675.0f
+#define DVFS_BANDIT_FREQ_MAX_MHZ            775.0f
 #define DVFS_BANDIT_FREQ_STEP_MHZ           12.5f
 
 #define DVFS_BANDIT_VCORE_MIN_MV            1050
@@ -61,6 +62,8 @@ typedef struct {
     DvfsBanditCell cells[DVFS_BANDIT_FREQ_STEPS][DVFS_BANDIT_VCORE_STEPS];
     uint8_t cur_freq_idx;
     uint8_t cur_vcore_idx;
+    uint8_t max_freq_idx;
+    bool overclock_enabled;
     uint16_t dwell_steps;
     uint32_t total_steps;
     uint16_t recovery_cooldown_steps;
@@ -84,12 +87,12 @@ typedef struct {
 } DvfsBanditSample;
 
 /**
- * @brief Maps an ASIC frequency in MHz onto the discrete 15-point grid [500.0, 675.0].
+ * @brief Maps an ASIC frequency in MHz onto the discrete 23-point grid [500.0, 775.0].
  */
 uint8_t dvfs_bandit_freq_to_idx(float freq_mhz);
 
 /**
- * @brief Converts a frequency grid index [0..14] to MHz.
+ * @brief Converts a frequency grid index [0..22] to MHz.
  */
 float dvfs_bandit_idx_to_freq(uint8_t freq_idx);
 
@@ -114,13 +117,25 @@ float dvfs_bandit_compute_effective_hashrate(float hashrate_ghs, float error_per
 float dvfs_bandit_compute_reward(const DvfsBanditSample * sample, bool fault_occurred);
 
 /**
- * @brief Initializes 2D Bandit state around target or restored safe operating point.
+ * @brief Initializes 2D Bandit state around target or restored safe operating point,
+ *        enforcing the 675 MHz ceiling when overclock_enabled is false or 775 MHz when true.
  */
 void dvfs_bandit_init(DvfsBanditState * state,
                       float target_freq_mhz,
                       uint16_t target_vcore_mv,
                       float restored_best_freq_mhz,
-                      uint16_t restored_best_vcore_mv);
+                      uint16_t restored_best_vcore_mv,
+                      bool overclock_enabled);
+
+/**
+ * @brief Updates the active frequency ceiling and immediately clamps cur_freq_idx / best_safe_freq_mhz.
+ */
+void dvfs_bandit_set_max_freq(DvfsBanditState * state, float max_freq_mhz);
+
+/**
+ * @brief Enables or disables Overclock Mode ceiling (775 MHz vs 675 MHz) with immediate clamping.
+ */
+void dvfs_bandit_set_overclock(DvfsBanditState * state, bool overclock_enabled);
 
 /**
  * @brief Multiplies discounted cell weights and reward sums by gamma in [0, 1].

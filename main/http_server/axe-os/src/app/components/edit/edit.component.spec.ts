@@ -1,4 +1,4 @@
-import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { ComponentFixture, fakeAsync, flush, TestBed, tick } from '@angular/core/testing';
 import { FormsModule, ReactiveFormsModule } from '@angular/forms';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 import { provideHttpClient } from '@angular/common/http';
@@ -126,5 +126,73 @@ describe('EditComponent', () => {
 
     dvfsControl.setValue(5);
     expect(dvfsControl.valid).toBeFalse();
+  });
+
+  it('should gate Enable Overclock Mode behind confirmation and update Adaptive label dynamically', fakeAsync(() => {
+    const nativeEl: HTMLElement = fixture.nativeElement;
+    const findButton = (text: string): HTMLButtonElement | undefined =>
+      Array.from(nativeEl.querySelectorAll('button')).find(b => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
+
+    expect(component.settingsUnlocked).toBeFalse();
+    expect(component.dvfsProfileOptions.find(o => o.value === 4)?.name)
+      .toBe('Adaptive (2D Bandit 500–675 MHz)');
+    expect(findButton('Enable Overclock Mode')).toBeTruthy();
+    expect(findButton('Disable Overclock Mode')).toBeUndefined();
+
+    // Request enable opens confirmation dialog without saving yet
+    findButton('Enable Overclock Mode')!.click();
+    fixture.detectChanges();
+    tick();
+
+    expect(component.overclockConfirmVisible).toBeTrue();
+    expect(systemApiSpy.updateSystem).not.toHaveBeenCalled();
+
+    // Canceling closes confirmation without enabling
+    component.cancelEnableOverclockMode();
+    fixture.detectChanges();
+    tick();
+    expect(component.overclockConfirmVisible).toBeFalse();
+    expect(component.settingsUnlocked).toBeFalse();
+    expect(systemApiSpy.updateSystem).not.toHaveBeenCalled();
+
+    // Confirming enables Overclock Mode, persists overclockEnabled=1, and updates Adaptive label
+    component.requestEnableOverclockMode();
+    fixture.detectChanges();
+    tick();
+    component.confirmEnableOverclockMode();
+    fixture.detectChanges();
+    tick();
+
+    expect(component.overclockConfirmVisible).toBeFalse();
+    expect(component.settingsUnlocked).toBeTrue();
+    expect(systemApiSpy.updateSystem).toHaveBeenCalledWith('', { overclockEnabled: 1 });
+    expect(component.dvfsProfileOptions.find(o => o.value === 4)?.name)
+      .toBe('Adaptive (2D Bandit 500–775 MHz OC)');
+    expect(findButton('Disable Overclock Mode')).toBeTruthy();
+    expect(findButton('Enable Overclock Mode')).toBeUndefined();
+
+    // Disabling returns to conservative label and persists overclockEnabled=0
+    systemApiSpy.updateSystem.calls.reset();
+    findButton('Disable Overclock Mode')!.click();
+    fixture.detectChanges();
+    tick();
+
+    expect(component.settingsUnlocked).toBeFalse();
+    expect(systemApiSpy.updateSystem).toHaveBeenCalledWith('', { overclockEnabled: 0 });
+    expect(component.dvfsProfileOptions.find(o => o.value === 4)?.name)
+      .toBe('Adaptive (2D Bandit 500–675 MHz)');
+    flush();
+  }));
+
+  it('should initialize Adaptive OC label when overclockEnabled is 1 in NVS', () => {
+    const ocFixture = TestBed.createComponent(EditComponent);
+    const ocComponent = ocFixture.componentInstance;
+
+    infoSubject.next({ ...baseInfo, overclockEnabled: 1 });
+    ocFixture.detectChanges();
+
+    expect(ocComponent.settingsUnlocked).toBeTrue();
+    expect(ocComponent.dvfsProfileOptions.find(o => o.value === 4)?.name)
+      .toBe('Adaptive (2D Bandit 500–775 MHz OC)');
   });
 });

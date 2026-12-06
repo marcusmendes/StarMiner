@@ -29,6 +29,8 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
 
   public savedChanges: boolean = false;
   public settingsUnlocked: boolean = false;
+  public overclockConfirmVisible: boolean = false;
+  private urlOcUnlocked: boolean = false;
 
   @Input() uri = '';
 
@@ -42,13 +44,7 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
 
   public displays = ["NONE", "SSD1306 (128x32)", "SSD1309 (128x64)", "SH1107 (64x128)", "SH1107 (128x128)"];
   public rotations = [0, 90, 180, 270];
-  public dvfsProfileOptions: Dropdown = [
-    { name: 'Manual', value: 0 },
-    { name: 'Efficiency (500–600 MHz)', value: 1 },
-    { name: 'Balanced (525–625 MHz)', value: 2 },
-    { name: 'Performance (550–675 MHz)', value: 3 },
-    { name: 'Adaptive (2D Bandit 500–675 MHz)', value: 4 },
-  ];
+  public dvfsProfileOptions: Dropdown = this.buildDvfsProfileOptions(false);
   public displayTimeoutControl: FormControl;
   public statsFrequencyControl: FormControl;
   public statsLimit: number = 720;
@@ -66,7 +62,9 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
       const urlOcParam = params['oc'] !== undefined;
       if (urlOcParam) {
         // If ?oc is in URL, enable overclock and save to NVS
+        this.urlOcUnlocked = true;
         this.settingsUnlocked = true;
+        this.updateDvfsProfileOptions();
         this.saveOverclockSetting(1);
         console.log(
           '🎉 The ancient seals have been broken!\n' +
@@ -155,8 +153,9 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
       this.statsLimit = info.statsLimit || 720;
 
       // Check if overclock is enabled in NVS
-      if (info.overclockEnabled) {
-        this.settingsUnlocked = true;
+      this.settingsUnlocked = Boolean(info.overclockEnabled) || this.urlOcUnlocked;
+      this.updateDvfsProfileOptions();
+      if (this.settingsUnlocked) {
         console.log(
           '🎉 Overclock mode is enabled from NVS settings!\n' +
           '⚡ Custom frequency and voltage values are available.'
@@ -262,8 +261,25 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
     this.updateSystem();
   }
 
+  requestEnableOverclockMode() {
+    this.overclockConfirmVisible = true;
+  }
+
+  cancelEnableOverclockMode() {
+    this.overclockConfirmVisible = false;
+  }
+
+  confirmEnableOverclockMode() {
+    this.overclockConfirmVisible = false;
+    this.toggleOverclockMode(true);
+  }
+
   toggleOverclockMode(enable: boolean) {
     this.settingsUnlocked = enable;
+    if (!enable) {
+      this.urlOcUnlocked = false;
+    }
+    this.updateDvfsProfileOptions();
     this.saveOverclockSetting(enable ? 1 : 0);
 
     if (enable) {
@@ -274,6 +290,25 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
     } else {
       console.log('🔒 Overclock mode disabled. Using safe preset values only.');
     }
+  }
+
+  private buildDvfsProfileOptions(overclockEnabled: boolean): Dropdown {
+    return [
+      { name: 'Manual', value: 0 },
+      { name: 'Efficiency (500–600 MHz)', value: 1 },
+      { name: 'Balanced (525–625 MHz)', value: 2 },
+      { name: 'Performance (550–675 MHz)', value: 3 },
+      {
+        name: overclockEnabled
+          ? 'Adaptive (2D Bandit 500–775 MHz OC)'
+          : 'Adaptive (2D Bandit 500–675 MHz)',
+        value: 4
+      },
+    ];
+  }
+
+  private updateDvfsProfileOptions(): void {
+    this.dvfsProfileOptions = this.buildDvfsProfileOptions(this.settingsUnlocked);
   }
 
   public restart() {

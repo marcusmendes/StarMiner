@@ -86,6 +86,7 @@ typedef enum {
     NVS_CONFIG_SELF_TEST_TEMP_WARMUP,
     NVS_CONFIG_SELF_TEST_TEMP_MAX,
     NVS_CONFIG_DVFS_PROFILE,
+    NVS_CONFIG_DVFS_WARM_START,
     NVS_CONFIG_COUNT
 } NvsConfigKey;
 
@@ -135,5 +136,9 @@ void nvs_config_set_float(NvsConfigKey key, float value);
 bool nvs_config_get_bool(NvsConfigKey key);
 void nvs_config_set_bool(NvsConfigKey key, bool value);
 Settings *nvs_config_get_settings(NvsConfigKey key);
+
+bool nvs_config_get_dvfs_warm_start(float * out_freq_mhz, uint16_t * out_vcore_mv, uint32_t * out_fingerprint_crc32);
+void nvs_config_set_dvfs_warm_start(float freq_mhz, uint16_t vcore_mv, uint32_t fingerprint_crc32);
+void nvs_config_clear_dvfs_warm_start(void);
 
 #endif // MAIN_NVS_CONFIG_H

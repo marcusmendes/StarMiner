@@ -55,6 +55,7 @@ static int last_temp = 0;
 static uint8_t s_vout_mode = 0x97;
 static bool s_vout_mode_cached = false;
 static int64_t s_last_vout_read_us = 0;
+static bool s_vout_output_enabled = false;
 
 
 static esp_err_t TPS546_parse_status(uint16_t);
@@ -339,8 +340,7 @@ static float ulinear16_2_float(uint16_t value)
 */
 static uint16_t float_2_ulinear16(float value)
 {
-    int exponent = get_vout_exponent();
-    return (uint16_t)(value / powf(2.0f, (float)exponent));
+    return pcm_float_to_ulinear16(value, get_vout_exponent());
 }
 
 /*--- Public TPS546 functions ---*/
@@ -360,6 +360,7 @@ esp_err_t TPS546_init(TPS546_CONFIG config)
     tps546_config = config;
     s_vout_mode_cached = false;
     s_last_vout_read_us = 0;
+    s_vout_output_enabled = false;
     if (s_tps_fault_mutex == NULL) {
         s_tps_fault_mutex = xSemaphoreCreateMutex();
     }
@@ -827,6 +828,10 @@ esp_err_t TPS546_check_status(GlobalState * GLOBAL_STATE) {
         return err;
     }
 
+    if (status & TPS546_STATUS_OFF) {
+        s_vout_output_enabled = false;
+    }
+
     //determine if this is a fault we care about
     if (status & PCM_PMBUS_FAULT_MASK) {
         if (SYSTEM_MODULE->power_fault == 0) {
@@ -1202,6 +1207,7 @@ esp_err_t TPS546_set_vout(float volts) {
 
     if (volts == 0) {
         /* turn off output */
+        s_vout_output_enabled = false;
         if (smb_write_byte(PMBUS_OPERATION, OPERATION_OFF) != ESP_OK) {
             ESP_LOGE(TAG, "Could not turn off Vout");
             return ESP_FAIL;
@@ -1215,28 +1221,32 @@ esp_err_t TPS546_set_vout(float volts) {
             /* set the output voltage */
             value = float_2_ulinear16(volts);
             if (smb_write_word(PMBUS_VOUT_COMMAND, value) != ESP_OK) {
-                ESP_LOGE(TAG, "Could not set Vout to %1.2f V", volts);
+                ESP_LOGE(TAG, "Could not set Vout to %.3f V", volts);
                 return ESP_FAIL;
             }
 
-            ESP_LOGI(TAG, "Vout changed to %1.2f V", volts);
+            ESP_LOGI(TAG, "Vout changed to %.3f V", volts);
 
-            /* turn on output */
-           if (smb_write_byte(PMBUS_OPERATION, OPERATION_ON) != ESP_OK) {
-                ESP_LOGE(TAG, "Could not turn on Vout");
-                return ESP_FAIL;
+            if (!s_vout_output_enabled) {
+                /* turn on output */
+                if (smb_write_byte(PMBUS_OPERATION, OPERATION_ON) != ESP_OK) {
+                    ESP_LOGE(TAG, "Could not turn on Vout");
+                    return ESP_FAIL;
+                }
+
+                //make sure operation was written correctly
+                if (smb_read_byte(PMBUS_OPERATION, &value8) != ESP_OK) {
+                    ESP_LOGE(TAG, "Could not read OPERATION");
+                    return ESP_FAIL;
+                }
+
+                if (value8 != OPERATION_ON) {
+                    ESP_LOGE(TAG, "Operation not set to ON: %02X", value8);
+                    s_vout_output_enabled = false;
+                } else {
+                    s_vout_output_enabled = true;
+                }
             }
-
-            //make sure operation was written correctly
-            if (smb_read_byte(PMBUS_OPERATION, &value8) != ESP_OK) {
-                ESP_LOGE(TAG, "Could not read OPERATION");
-                return ESP_FAIL;
-            }
-
-            if (value8 != OPERATION_ON) {
-                ESP_LOGE(TAG, "Operation not set to ON: %02X", value8);
-            }
-
         }
     }
     return ESP_OK;
